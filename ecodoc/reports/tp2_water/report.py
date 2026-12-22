@@ -97,9 +97,18 @@
       }],
     "recycled": 40.0, "reused": 0.0, "used_own": 10.0   # сводные показатели
   }
+
+Оборотная вода (ПЛ-50, P5-26а): объём — ключ extra.water.recycled_volume
+(тыс. м³); прежний ключ recycled — объём только в старых базах и только если
+это число. Разборщик ООС (parsers/oos_water) пишет в recycled ПРИЗНАК
+«оборотная система есть» (true/false) — это не объём: true печатался как
+1,0 тыс. м³, строка «true» роняла форму. Система есть, объёма нет — графа
+пустая (0 значил бы «оборотной воды нет»), пробел в validate и файлы с
+префиксом ЧЕРНОВИК_; признак false или записи нет — 0, как раньше.
 """
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
 from lxml import etree
@@ -107,6 +116,7 @@ from openpyxl.utils import get_column_letter
 
 from ecodoc.core.models import Issue
 from ecodoc.core.money import D
+from ecodoc.core.num import doc as _num_doc
 from ecodoc.core.registry import register
 from ecodoc.render import xlsx
 from ecodoc.render.xmlutil import el, write_tree
@@ -114,6 +124,64 @@ from ecodoc.reports.base import Report
 
 NPA_SHORT = ("Приказ Росстата от 02.10.2024 № 445 (в ред. приказа от "
              "06.08.2026 № 473)")
+
+#: префикс файла, который выпускается только черновиком — тот же, что у
+#: 2-ТП (воздух) (reports/tp2_air.DRAFT_PREFIX) и отчёта ПЭК
+DRAFT_PREFIX = "ЧЕРНОВИК_"
+#: префикс формы, которая объекту не нужна (gui/server.NOT_REQUIRED_PREFIX);
+#: стоит первым: «НЕ_ТРЕБУЕТСЯ_ЧЕРНОВИК_<имя>»
+NOT_REQUIRED_PREFIX = "НЕ_ТРЕБУЕТСЯ_"
+#: вкладка окна, где вводится объём оборотной воды
+WATER_TAB = "вкладка СБРОСЫ"
+# значения-признаки «система есть / нет» (разборщик ООС, ручной текст) — не объём
+_FLAG_YES = {"true", "да", "есть", "yes", "имеется", "предусмотрена", "предусмотрено"}
+_FLAG_NO = {"false", "нет", "no", "отсутствует", "не предусмотрена", "не предусмотрено"}
+
+
+def _vol(v):
+    """Объём (Decimal) из числа или строки-числа («12,5»); None — пусто или
+    не число: признак true/false (bool — признак, а не 1/0), «да», текст."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float, Decimal)):
+        d = D(v)
+    else:
+        s = str(v).strip()
+        if not s:
+            return None
+        try:
+            d = D(s)
+        except ValueError:
+            return None
+    return d if d.is_finite() else None
+
+
+def _flag(v):
+    """Признак системы: True (есть) / False (нет) / None — не признак.
+
+    Сознательно не общее правило core/num.flag (ЗП-10, М9-5): у признака
+    системы 2-ТП (водхоз) свои слова — «есть», «имеется», «предусмотрена» /
+    «отсутствует», «не предусмотрена», а «1» / «0» в той же графе — объём
+    (тыс. м³, _src_vol), а не «да / нет»; сведение к num.flag превратило бы
+    объём 1 в признак."""
+    if isinstance(v, bool):
+        return v
+    s = str(v if v is not None else "").strip().lower().replace("ё", "е")
+    if s in _FLAG_YES:
+        return True
+    if s in _FLAG_NO:
+        return False
+    return None
+
+
+def _src_vol(rec: dict, key: str):
+    """Графа 29/30 источника: «<key>_volume», иначе «<key>», только если это
+    число; признак (true / «да») или пусто — "" (графа пустая, не 1,0)."""
+    for k in (f"{key}_volume", key):
+        n = _vol(rec.get(k))
+        if n is not None:
+            return n
+    return ""
 
 _MONTH_NAMES = ("январь", "февраль", "март", "апрель", "май", "июнь",
                 "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь")
@@ -281,7 +349,81 @@ class TP2Water(Report):
     title = "2-ТП (водхоз)"
 
     def _water(self) -> dict:
-        return self.ctx.extra.get("water", {}) or {}
+        w = self.ctx.extra.get("water", {}) or {}
+        return w if isinstance(w, dict) else {}
+
+    def _recycled(self):
+        """(объём Decimal | None, состояние) оборотной воды для «Сводки» и
+        <ОборотнаяВода>: «volume» — объём известен (recycled_volume; в старых
+        базах — recycled, если это число); «none» — системы нет (признак
+        false) или записи о ней нет → 0; «unknown» — система по проекту
+        есть (признак true / «да»), объёма нет → пусто и черновик; «bad» —
+        значение не число и не признак → пусто, предупреждение, черновик."""
+        w = self._water()
+        rv = w.get("recycled_volume")
+        if rv not in (None, ""):
+            n = _vol(rv)
+            return (n, "volume") if n is not None else (None, "bad")
+        old = w.get("recycled")
+        if old in (None, ""):
+            return D(0), "none"
+        n = _vol(old)
+        if n is not None:
+            return n, "volume"
+        f = _flag(old)
+        if f is False:
+            return D(0), "none"
+        return None, ("unknown" if f else "bad")
+
+    def _summary_value(self, key: str):
+        """Сводный показатель reused / used_own: нет записи (или false) — 0,
+        как раньше; число — число; иначе None (не исключение — предупреждение
+        validate, графа пустая)."""
+        v = self._water().get(key)
+        if v in (None, "") or v is False:
+            return D(0)
+        return _vol(v)
+
+    def _recycled_gaps(self) -> list[str]:
+        """Пробелы оборотной воды, из-за которых форма — только ЧЕРНОВИК_."""
+        out = []
+        w = self._water()
+        _n, st = self._recycled()
+        if st == "unknown":
+            out.append("оборотная система по проекту есть, объём оборотной воды не "
+                       f"указан ({WATER_TAB})")
+        elif st == "bad":
+            raw = w.get("recycled_volume")
+            if raw in (None, ""):
+                raw = w.get("recycled")
+            out.append(f"объём оборотной воды «{raw}» — не число; укажите объём, "
+                       f"тыс. м³ ({WATER_TAB})")
+        for s in w.get("intake", []) or []:
+            if not isinstance(s, dict):
+                continue
+            if _src_vol(s, "recycled") == "" and _flag(s.get("recycled")) is True:
+                out.append(f"источник «{s.get('name', '')}»: оборотная система есть, "
+                           f"объём (гр. 29) не указан ({WATER_TAB})")
+        return out
+
+    def draft_reasons(self) -> list[str]:
+        """Почему форма выходит только как ЧЕРНОВИК_ (пусто — чистовик): объём
+        оборотной воды неизвестен при оборотной системе, которая по проекту
+        есть (печатать 0 — ложное «оборотной воды нет»)."""
+        return self._recycled_gaps()
+
+    def _out_path(self, out_path: Path) -> Path:
+        """Путь файла (xlsx и xml): при draft_reasons — с префиксом ЧЕРНОВИК_
+        (как у 2-ТП (воздух)); уже стоящие префиксы не задваиваются,
+        НЕ_ТРЕБУЕТСЯ_ остаётся первым. Вызывающий (окно, пакет к подаче,
+        CLI) берёт возвращённый путь."""
+        out_path = self._ensure_dir(out_path)
+        name = out_path.name
+        marked = name.startswith(NOT_REQUIRED_PREFIX)
+        core = name[len(NOT_REQUIRED_PREFIX):] if marked else name
+        if self.draft_reasons() and not core.startswith(DRAFT_PREFIX):
+            core = DRAFT_PREFIX + core
+        return out_path.with_name((NOT_REQUIRED_PREFIX if marked else "") + core)
 
     def validate(self) -> list[Issue]:
         issues: list[Issue] = []
@@ -292,11 +434,20 @@ class TP2Water(Report):
             issues.append(Issue("warning", "ОКПО", "для 2-ТП обязателен код ОКПО"))
         if not self.ctx.period.year:
             issues.append(Issue("error", "период", "не указан отчётный год"))
+        # ФИО руководителя в подписи формы в родительном падеже — печатается
+        # как в карточке (молча не меняется), пробел — общим правилом падежа
+        # (core/approver.head_fio, как у других форм и документов разработки)
+        from ecodoc.core import approver
+        fio_gap = approver.head_fio(self.ctx, "в форме", o.director_name, card=True)[1]
+        if fio_gap:
+            issues.append(Issue("warning", "руководитель", fio_gap))
         w = self._water()
         if not w.get("intake") and not w.get("discharge"):
+            # ключи базы extra.water.intake / discharge — словами окна (ЗП-10, GEN9-3)
             issues.append(Issue("error", "водоучёт",
-                                "нет данных водозабора/водоотведения "
-                                "(заполните extra.water: intake/discharge)"))
+                                "нет данных водозабора/водоотведения — заполните таблицы "
+                                "«Забор воды, тыс. м³/год» и «Водоотведение, тыс. м³/год» "
+                                "(вкладка ОБЪЕКТ → Сбросы)"))
         for part in ("intake", "discharge"):
             for rec in w.get(part, []):
                 q = str(rec.get("quality", "") or "")
@@ -379,12 +530,26 @@ class TP2Water(Report):
                     issues.append(Issue(
                         "warning", "месяцы",
                         f"{part}: сумма помесячных объёмов не сходится с "
-                        f"годовым (расхождение {diff} тыс. м³)"))
+                        f"годовым (расхождение {_num_doc(diff)} тыс. м³)"))
+        # ПЛ-50: признак оборотной системы — не объём; без объёма графа пустая
+        # и форма — только ЧЕРНОВИК_ (0 значил бы «оборотной воды нет»)
+        for g in self._recycled_gaps():
+            issues.append(Issue(
+                "warning", "оборотная вода",
+                f"{g} — графа «Оборотная вода» пустая, форма выпускается только "
+                f"как {DRAFT_PREFIX}"))
+        for key, label in (("reused", "повторно-последовательное водоснабжение"),
+                           ("used_own", "использовано на собственные нужды")):
+            if self._summary_value(key) is None:
+                issues.append(Issue(
+                    "warning", "водоучёт",
+                    f"{label}: значение «{w.get(key)}» — не число, тыс. м³; в форме "
+                    f"графа пустая ({WATER_TAB})"))
         return issues
 
     # ---------------- XML -------------------------------------------------
     def render_xml(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
         o = self.ctx.organization
         w = self._water()
         # version 0.3 — добавлены реквизиты документов, коды-классификаторы,
@@ -423,8 +588,8 @@ class TP2Water(Report):
             _optn(x, "Потери", s.get("losses"))                  # гр.26
             _opt(x, "ОКАТОИспользования", s.get("use_okato"))    # гр.27
             _opt(x, "ВХУИспользования", s.get("use_vhu"))        # гр.28
-            _optn(x, "Оборотная", s.get("recycled"))             # гр.29
-            _optn(x, "Повторная", s.get("reused"))               # гр.30
+            _optn(x, "Оборотная", _src_vol(s, "recycled"))       # гр.29
+            _optn(x, "Повторная", _src_vol(s, "reused"))         # гр.30
             _optn(x, "ИспользованоВсего", s.get("used_total"))   # гр.31
             for u in s.get("uses", []):                          # гр.32-43
                 el(x, "ВидИспользования", float(D(u.get("volume", 0))),
@@ -476,15 +641,23 @@ class TP2Water(Report):
                        else "кг")
                 el(z, "Наименование", zv.get("name", ""))
                 el(z, "Масса", float(D(zv.get("mass", 0))))
-        el(root, "ОборотнаяВода", float(D(w.get("recycled", 0))))
-        el(root, "ПовторноПоследовательная", float(D(w.get("reused", 0))))
-        el(root, "ИспользованоНаСобственныеНужды", float(D(w.get("used_own", 0))))
+        # сводные показатели: объём неизвестен (система есть, объёма нет; не
+        # число) — элемент не выводится (в бланке № 445 отдельной графы нет —
+        # это служебный итог, обязательным его образец формы не делает), а не 0
+        rec, _st = self._recycled()
+        if rec is not None:
+            el(root, "ОборотнаяВода", float(rec))
+        for tag, key in (("ПовторноПоследовательная", "reused"),
+                         ("ИспользованоНаСобственныеНужды", "used_own")):
+            v = self._summary_value(key)
+            if v is not None:
+                el(root, tag, float(v))
         write_tree(root, out_path)
         return out_path
 
     # ---------------- Печатная форма --------------------------------------
     def render_print(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
         w = self._water()
         wb = xlsx.new_workbook()
         self._title_page(wb, w)
@@ -683,8 +856,8 @@ class TP2Water(Report):
                 _numv(s.get("measured")),                        # гр.25
                 _numv(s.get("losses")),                          # гр.26
                 s.get("use_okato", ""), s.get("use_vhu", ""),    # гр.27-28
-                _numv(s.get("recycled")),                        # гр.29
-                _numv(s.get("reused")),                          # гр.30
+                _numv(_src_vol(s, "recycled")),                  # гр.29
+                _numv(_src_vol(s, "reused")),                    # гр.30
                 _numv(s.get("used_total")),                      # гр.31
                 *_pairs_row(s.get("uses", []), S1_USE_PAIRS),    # гр.32-41
                 *_pairs_row(s.get("transfers", []),
@@ -778,12 +951,15 @@ class TP2Water(Report):
                         widths=[40, 20])
         xlsx.data_row(ws, 2, ["Забрано воды, всего", float(total_in)])
         xlsx.data_row(ws, 3, ["Отведено (сброшено), всего", float(total_out)])
+        # объём неизвестен — ячейка пустая (0 значил бы «оборотной воды нет»)
+        rec, _st = self._recycled()
+        reused, own = self._summary_value("reused"), self._summary_value("used_own")
         xlsx.data_row(ws, 4, ["Оборотное водоснабжение",
-                              float(D(w.get("recycled", 0)))])
+                              float(rec) if rec is not None else None])
         xlsx.data_row(ws, 5, ["Повторно-последовательное водоснабжение",
-                              float(D(w.get("reused", 0)))])
+                              float(reused) if reused is not None else None])
         xlsx.data_row(ws, 6, ["Использовано на собственные нужды",
-                              float(D(w.get("used_own", 0)))])
+                              float(own) if own is not None else None])
         xlsx.data_row(ws, 8, ["Форма / ОКУД", "2-ТП (водхоз) / 0609060"])
         xlsx.data_row(ws, 9, ["Основание", NPA_SHORT])
         xlsx.data_row(ws, 10, ["Адресат", "территориальный орган "
@@ -797,3 +973,6 @@ class TP2Water(Report):
                                "расходов оборотного/повторного водоснабжения, "
                                "водоотведения, масс ЗВ более чем на 10 % "
                                "(п. 1.10 в ред. № 473)"])
+        reasons = self.draft_reasons()
+        if reasons:                       # служебная пометка — только в черновике
+            xlsx.data_row(ws, 14, ["ЧЕРНОВИК — не для подачи", "; ".join(reasons)])

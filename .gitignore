@@ -3,6 +3,8 @@
 __pycache__/
 *.pyc
 *.egg-info/
+# Локальный кеш PowerShell при проверке с изолированным профилем.
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache
 build/
 dist/
 

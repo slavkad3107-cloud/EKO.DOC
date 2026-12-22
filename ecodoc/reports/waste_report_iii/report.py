@@ -5,8 +5,9 @@
 размещении отходов для III категории / МСП» в законодательстве НЕТ.
 Единственная когда-либо существовавшая отдельная форма — Приказ Минприроды
 № 30 от 16.02.2010 — отменена с 01.01.2021 (ПП РФ от 18.09.2020 № 1496),
-а для МСП регионального надзора не применялась уже с 01.01.2016. С 01.01.2019
-п. 7 ст. 18 ФЗ-89 «Об отходах производства и потребления» требует от ЮЛ и ИП
+а для МСП регионального надзора не применялась уже с 01.01.2016. С 01.01.2020
+п. 5 ст. 18 ФЗ-89 «Об отходах производства и потребления» (в ред. № 450-ФЗ от
+27.12.2019; пункты статьи — core/applicability.FZ89_ST18) требует от ЮЛ и ИП
 на объектах III категории представлять эти сведения В СОСТАВЕ отчёта об
 организации и о результатах ПЭК (форма — Приказ Минприроды № 173 от
 15.03.2024 в ред. № 262 от 12.05.2025; таблицы 4.2 и 4.3 раздела 4), срок —
@@ -38,9 +39,11 @@ from pathlib import Path
 
 from lxml import etree
 
+from ecodoc.core.applicability import FZ89_ST18
 from ecodoc.core.models import Issue
 from ecodoc.core.money import D
 from ecodoc.core.registry import register
+from ecodoc.reports import _site
 from ecodoc.render import xlsx
 from ecodoc.render.xmlutil import el, write_tree
 from ecodoc.reports.base import Report
@@ -91,8 +94,41 @@ class WasteReportIII(Report):
         e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
         return e.get("waste_receivers", [])
 
+    def _objects(self) -> list:
+        """Объекты справки (ЗП-6, H-R2): на учёте НВОС (nvos.registered_
+        objects), объекты без кода — только если на учёте нет ни одного (как в
+        отчёте ПЭК и декларации). Раньше — ctx.objects: <ОбъектНВОС код=''> с
+        ОКТМО стройки без кода рядом с объектом на учёте (core/applicability.
+        report_objects)."""
+        return _site.objects(self.ctx)
+
+    def _merged(self) -> tuple[list, list[dict]]:
+        """Строки листа «Движение отходов» и XML — строка на вид отхода (код
+        ФККО), как в таблице 4.2 отчёта ПЭК и в 2-ТП (отходы): записи одного
+        кода сводятся core/waste_agg.merge_same_code. До ЗП-9 код двух записей
+        печатался двумя строками (масса дубля удвоена молча)."""
+        from ecodoc.core.waste_agg import merge_same_code
+        return merge_same_code(self.ctx.wastes or [])
+
+    def draft_reasons(self) -> list[str]:
+        """Почему справка выходит только ЧЕРНОВИК_ (пусто — чистовик): код ФККО
+        записан в перечне несколько раз с одинаковыми данными (двойной ввод или
+        две партии) или с разными классами опасности — то же правило и те же
+        слова, что у 2-ТП (отходы) и отчёта ПЭК."""
+        from ecodoc.core.waste_agg import same_code_draft_reasons
+        return same_code_draft_reasons(self._merged()[1])
+
+    def _out_path(self, out_path: Path) -> Path:
+        """Путь файла (xml и xlsx): при draft_reasons — с префиксом ЧЕРНОВИК_
+        (уже стоящий не задваивается); вызывающий берёт возвращённый путь."""
+        from ecodoc.core.waste_agg import DRAFT_PREFIX
+        out_path = self._ensure_dir(out_path)
+        if self.draft_reasons() and not out_path.name.startswith(DRAFT_PREFIX):
+            out_path = out_path.with_name(DRAFT_PREFIX + out_path.name)
+        return out_path
+
     def validate(self) -> list[Issue]:
-        issues: list[Issue] = []
+        issues: list[Issue] = _site.issues(self.ctx, warn_skipped=True)
         o = self.ctx.organization
         if not o.inn:
             issues.append(Issue("error", "ИНН", "не указан ИНН"))
@@ -104,18 +140,53 @@ class WasteReportIII(Report):
             issues.append(Issue("warning", "руководитель",
                                 "не указан руководитель (ФИО) — в справке "
                                 "печатается «—»"))
-        transferred = {w.fkko_code for w in self.ctx.wastes if D(w.transferred) > 0}
-        with_recv = {r.get("fkko") for r in self._receivers()}
-        missing = transferred - with_recv
+        else:
+            # ЗБ-59: должность руководителя — только по данным
+            from ecodoc.core import org_guard
+            title_gap = org_guard.head_title_gap(self.ctx)
+            if title_gap:
+                issues.append(Issue("warning", "должность руководителя",
+                                    title_gap + " — в справке «Руководитель» только ФИО"))
+            # ФИО в родительном падеже: печатается как в карточке (молча не
+            # меняется), пробел — общим правилом падежа (core/approver)
+            from ecodoc.core import approver
+            fio_gap = approver.head_fio(self.ctx, "в справке", o.director_name, card=True)[1]
+            if fio_gap:
+                issues.append(Issue("warning", "руководитель", fio_gap))
+        # строка — вид отхода: записи одного кода сведены (правило и слова 2-ТП
+        # (отходы), core/waste_agg); класс записи ≠ 11-й цифре кода ФККО
+        from ecodoc.core import waste_agg as _wa
+        rows, notes = self._merged()
+        issues.extend(_wa.same_code_issues(notes, what="справка"))
+        issues.extend(_wa.class_digit_issues(self.ctx.wastes))
+        # вид размещения — по строке справки: размещение на своём объекте без
+        # вида (placed_kind_unknown) печатается как есть — «Всего» гр. 17 есть,
+        # гр. 18–19 по этой массе 0; без пометки справка выходила чистовиком, а
+        # у строки кода, сведённой из записи с видом и записи без вида,
+        # «хранение + захоронение» не сходилось с «размещено» молча (ЗП-9,
+        # ревью). Печать не меняется (вид не выдумываем) — одно предупреждение
+        # на строку с суммой масс без вида по разным записям строки (дубль —
+        # один раз), словами окна (ЗП-10, RF9-3 / GEN9-2; общий помощник 2-ТП)
+        for code, mass in _wa.placed_unknown_by_row(self.ctx.wastes or []):
+            issues.append(Issue("warning", f"размещение/{code}", _wa.placed_unknown_text(mass)))
+        # получатели — из справок-актов (core/waste_agg.apply_acts: графа
+        # «Приёмщик/полигон»); сверка по коду из 11 цифр
+        transferred = {_wa.norm_fkko(w.fkko_code) or str(w.fkko_code or "").strip(): w
+                       for w in rows if D(w.transferred) > 0}
+        with_recv = {_wa.norm_fkko(r.get("fkko")) for r in self._receivers() if isinstance(r, dict)}
+        missing = [w for k, w in transferred.items() if k not in with_recv]
         if missing:
+            from ecodoc.core import fkko as _fkko
             issues.append(Issue("warning", "получатели",
-                                "для переданных отходов не указаны получатели "
-                                f"(extra.waste_receivers): {', '.join(sorted(missing))}"))
+                                "для переданных отходов не указаны получатели — графа "
+                                "«Приёмщик/полигон» справок-актов (вкладка ОБЪЕКТ → Отходы): "
+                                + ", ".join(sorted(_fkko.fmt(w.fkko_code) or str(w.fkko_code or "")
+                                                   for w in missing))))
         if not self.ctx.objects:
             issues.append(Issue("warning", "объект",
                                 "не указан объект НВОС — сведения раздела 4 отчёта "
                                 "ПЭК привязываются к объекту (код, категория, ОКТМО)"))
-        for w in self.ctx.wastes:
+        for w in rows:                  # баланс — по строке (код сведён)
             # Приход по табл. 4.2 ПЭК = наличие на начало (гр.5 хранение +
             # гр.6 накопление) + образовано + получено — без accumulated_start_nakopl
             # баланс ложно «не сходился» на согласованных данных.
@@ -125,15 +196,16 @@ class WasteReportIII(Report):
                    - D(w.placed_norm) - D(w.placed_over))
             end = D(w.accumulated_end) + D(w.accumulated_end_nakopl)
             if abs(bal - end) > D("0.001"):
-                issues.append(Issue("warning", f"баланс/{w.fkko_code}",
+                issues.append(Issue("warning", f"баланс/{_wa.issue_code(w.fkko_code, w.name)}",
                                     f"наличие на конец {end} ≠ баланс {bal}"))
         return issues
 
     # ------------------------------------------------------------------ XML
     def render_xml(self, out_path: Path) -> Path:
         """Внутренний XML программы (не конверт ЛКПП — такой схемы для этих
-        сведений не существует; в ЛКПП подаётся только отчёт ПЭК)."""
-        out_path = self._ensure_dir(out_path)
+        сведений не существует; в ЛКПП подаётся только отчёт ПЭК). При
+        draft_reasons — ЧЕРНОВИК_ с элементом <Черновик>."""
+        out_path = self._out_path(out_path)
         o = self.ctx.organization
         root = etree.Element("СправкаДвижениеОтходов", version="0.4",
                              назначение="раздел 4 отчёта ПЭК (Приказ № 173)")
@@ -143,14 +215,18 @@ class WasteReportIII(Report):
         el(org, "ОГРН", o.ogrn)
         el(org, "ОКПО", o.okpo)
         el(org, "ОКТМО", o.oktmo)
-        for ob in self.ctx.objects:
+        el(org, "ЮридическийАдрес", o.address)
+        for ob in self._objects():                  # ЗП-6, H-R2: на учёте
             x = el(org, "ОбъектНВОС", код=ob.code)
             el(x, "Категория", ob.category)
             el(x, "Адрес", ob.address)
             el(x, "ОКТМО", ob.oktmo or o.oktmo)
+        reasons = self.draft_reasons()
+        if reasons:
+            el(root, "Черновик", "; ".join(reasons))
         el(root, "ОтчётныйГод", self.ctx.period.year)
         items = el(root, "Отходы")
-        for w in self.ctx.wastes:
+        for w in self._merged()[0]:                 # строка — вид отхода (код ФККО)
             x = el(items, "Отход", фкко=w.fkko_code, класс=w.hazard_class)
             el(x, "Наименование", w.name)
             # наличие на начало/конец года раздельно, как графы 5/6 и 20/21
@@ -186,7 +262,7 @@ class WasteReportIII(Report):
 
     # ---------------------------------------------------------------- XLSX
     def render_print(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
         wb = xlsx.new_workbook()
         self._general(wb)
         self._movement(wb)
@@ -199,8 +275,13 @@ class WasteReportIII(Report):
         ws = wb.create_sheet("Общие сведения")
         ws.column_dimensions["A"].width = 40
         ws.column_dimensions["B"].width = 56
-        ob = self.ctx.objects[0] if self.ctx.objects else None
-        director = " ".join(s for s in (o.director_position, o.director_name)
+        objs = self._objects()                      # ЗП-6, H-R2: первый на учёте
+        ob = objs[0] if objs else None
+        # ЗБ-59: должность по данным (org_guard.head_title_for: у ИП —
+        # «Индивидуальный предприниматель», не умолчание карточки «Генеральный
+        # директор»; по данным не известна — одно ФИО, пробел в validate())
+        from ecodoc.core import org_guard
+        director = " ".join(s for s in (org_guard.head_title_for(self.ctx), o.director_name)
                             if s and str(s).strip()).strip()
         rows = [
             ("СПРАВКА О ДВИЖЕНИИ ОТХОДОВ ЗА ГОД "
@@ -208,7 +289,7 @@ class WasteReportIII(Report):
             ("⚠ Отдельной подачи у этого документа НЕТ. Отдельной формы "
              "отчётности об отходах для III категории / МСП в законодательстве "
              "не существует: приказ Минприроды № 30 отменён с 01.01.2021.", ""),
-            ("п. 7 ст. 18 ФЗ-89: объекты III категории представляют эти сведения "
+            (f"{FZ89_ST18['iii']} ст. 18 ФЗ-89: объекты III категории представляют эти сведения "
              "В СОСТАВЕ отчёта ПЭК (приказ Минприроды от 15.03.2024 № 173 "
              "ред. 12.05.2025, таблицы 4.2 и 4.3), срок — до 25 марта.", ""),
             ("Региональный надзор — тот же отчёт ПЭК в орган субъекта РФ. "
@@ -231,6 +312,11 @@ class WasteReportIII(Report):
             ("Руководитель",
              director if (o.director_name or "").strip() else "—"),
         ]
+        for other in objs[1:]:
+            rows.extend([
+                ("Объект НВОС (код / категория)", _pair(other.code, other.category)),
+                ("Адрес объекта / ОКТМО", _pair(other.address, other.oktmo)),
+            ])
         for i, (k, v) in enumerate(rows, 1):
             a = ws.cell(row=i, column=1, value=k)
             ws.cell(row=i, column=2, value=v)
@@ -299,7 +385,7 @@ class WasteReportIII(Report):
                          "S": 13, "T": 10, "U": 10})
         xlsx.heights(ws, {2: 75, 3: 60})
         r = 5
-        for n, w in enumerate(self.ctx.wastes, 1):
+        for n, w in enumerate(self._merged()[0], 1):   # строка — вид отхода (код ФККО)
             xlsx.data_row(ws, r, [
                 n, w.name, w.fkko_code, w.hazard_class,
                 float(D(w.accumulated_start)),

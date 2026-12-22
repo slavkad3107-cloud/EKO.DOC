@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+from ecodoc.core.atomic import atomic_replace
+
 import json
 import threading
 from pathlib import Path
@@ -42,7 +44,7 @@ def save(site_dir: str | Path, data: dict) -> Path:
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
                    encoding="utf-8")
-    tmp.replace(p)
+    atomic_replace(tmp, p)
     return p
 
 
@@ -100,22 +102,39 @@ def doc_by_sha(site_dir: str | Path, sha1: str) -> dict | None:
     return load(site_dir)["docs"].get(sha1)
 
 
+def _named(data: dict, name: str) -> list[tuple[str, dict]]:
+    """Записи реестра с этим именем файла — от ранней к поздней: по дате
+    приёма (received, ISO), при равной — по порядку записи в реестре."""
+    hits = [(str(rec.get("received") or ""), i, sha, rec)
+            for i, (sha, rec) in enumerate((data.get("docs") or {}).items())
+            if isinstance(rec, dict) and rec.get("file") == name]
+    return [(sha, rec) for _when, _i, sha, rec in sorted(hits, key=lambda h: h[:2])]
+
+
+def shas_by_name(site_dir: str | Path, name: str) -> list[str]:
+    """Все sha1 документов с этим именем файла — от раннего к позднему. Имя
+    не уникально: в настоящих данных объекта испытаний «акт отходов 2 кв 26.docx»
+    принят дважды с разным содержимым (волна ЗБ, Х-22)."""
+    return [sha for sha, _rec in _named(load(site_dir), name)] if name else []
+
+
 def sha_by_name(site_dir: str | Path, name: str) -> str:
-    """sha1 документа по имени файла (последний с таким именем)."""
-    for sha, rec in load(site_dir)["docs"].items():
-        if rec.get("file") == name:
-            return sha
-    return ""
+    """sha1 документа по имени файла (последний с таким именем). Было —
+    ПЕРВЫЙ, вопреки этой строке: «Переразобрать» второго документа с тем же
+    именем брал из кэша текст первого (Х-22). Где sha1 известен — работать по
+    нему, имя не уникально (см. shas_by_name)."""
+    return (shas_by_name(site_dir, name) or [""])[-1]
 
 
 def kind_of(site_dir: str | Path, file: str) -> str:
     """Машинный класс документа (см. intake/classify.KINDS) по имени файла:
-    doc_type из реестра, а для старых записей без него — по имени."""
+    doc_type из реестра (при нескольких записях с этим именем — последней,
+    как sha_by_name), а для старых записей без него — по имени."""
     from ecodoc.intake import classify
     name = str(file or "").split(" (лист")[0]
     if name:
-        for rec in load(site_dir)["docs"].values():
-            if rec.get("file") == name and rec.get("doc_type"):
+        for _sha, rec in reversed(_named(load(site_dir), name)):
+            if rec.get("doc_type"):
                 return rec["doc_type"]
     return classify.classify_name(name).kind
 

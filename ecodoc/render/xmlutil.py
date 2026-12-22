@@ -9,13 +9,24 @@ from lxml import etree
 
 
 def el(parent, tag: str, text=None, **attrs):
-    """Создать дочерний элемент с текстом и атрибутами."""
+    """Создать дочерний элемент с текстом и атрибутами.
+
+    Число (Decimal, float) — обычной десятичной записью, без экспоненты
+    (ПЛ-226, точечная правка зоны NUM волны ЗП-2): str(Decimal) малой массы
+    давал <Масса>9E-7</Масса>, «круглой нормализованной» — 3.5E+2."""
+    from decimal import Decimal
+
+    from ecodoc.core import num
+
+    def text_of(v) -> str:
+        return num.plain(v) if isinstance(v, (Decimal, float)) else str(v)
+
     e = etree.SubElement(parent, tag)
     if text is not None:
-        e.text = str(text)
+        e.text = text_of(text)
     for k, v in attrs.items():
         if v is not None:
-            e.set(k, str(v))
+            e.set(k, text_of(v))
     return e
 
 

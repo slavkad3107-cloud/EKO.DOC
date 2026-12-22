@@ -171,13 +171,49 @@ def _sanitize_parsed(parsed) -> list[str]:
     return dropped
 
 
+CHANGED_WHILE_ASKED = ("данные площадки изменились, пока модель отвечала, — ответ не применён; "
+                       "повторите задание")
+
+
+def ctx_version(org: str, site: str) -> str:
+    """Отпечаток context.json площадки (время изменения и размер — как
+    gui.server._ctx_version); '' — файла нет или вне рабочего пространства."""
+    if not (org and site):
+        return ""
+    from ecodoc.core import workspace
+    try:
+        st = (workspace.site_dir(org, site) / "context.json").stat()
+        return f"{int(st.st_mtime_ns)}-{st.st_size}"
+    except OSError:
+        return ""
+
+
 def run_task(ctx: ReportContext, scope: str, task: str,
-             apply_changes: bool = False, org: str = "", site: str = "") -> dict:
-    """Выполнить задание пользователя над данными раздела."""
+             apply_changes: bool = False, org: str = "", site: str = "",
+             version: str | None = None) -> dict:
+    """Выполнить задание пользователя над данными раздела.
+
+    ПЛ-41 (P9-23, шаг 3; хвост Х-21 / P9-31): ответ модели применяется к базе,
+    только если база площадки не менялась, пока модель отвечала. version —
+    отпечаток context.json в момент, когда ctx прочитан (ctx_version; не задан —
+    берётся в начале задания, до запроса к модели). Перед применением, под
+    коротким замком площадки (site_lock.update), отпечаток сверяется заново:
+    изменился (приём, правка в окне, другое окно) — ответ не применяется
+    (CHANGED_WHILE_ASKED), база не трогается. Идёт приём документов по
+    площадке — задание с применением отказывает сразу, до запроса к модели
+    (site_lock.SiteBusy, ответ {"error", "busy": true})."""
     from ecodoc.ai.analyzer import _parse_json
     from ecodoc.ai.detect import ensure_configured
     from ecodoc.ai.providers import chat_with_fallback
+    from ecodoc.core import site_lock
 
+    if apply_changes and org and site:
+        try:
+            site_lock.write_guard(org, site)
+        except site_lock.SiteBusy as e:
+            return {"error": str(e), "busy": True, "applied": []}
+    if version is None:
+        version = ctx_version(org, site)
     cfg = ensure_configured()
     if not cfg.provider:
         return {"error": "ИИ не настроен: Сервис → Выбор ИИ (или «Проверить модели»)."}
@@ -193,31 +229,51 @@ def run_task(ctx: ReportContext, scope: str, task: str,
            "warnings": [str(w)[:300] for w in (out.get("warnings") or [])],
            "data": out.get("data"), "applied": []}
     if apply_changes and isinstance(out.get("data"), dict):
-        from ecodoc.core import workspace
-        before = {"объекты": len(ctx.objects), "отходы": len(ctx.wastes),
-                  "справки-акты": len(ctx.waste_acts),
-                  "вещества": len(ctx.pollutants)}
-        backup = ""
-        if org and site:
-            # ответ модели ЗАМЕНЯЕТ раздел целиком: усечённый ответ вычистит
-            # позиции, поэтому перед применением откладываем копию данных
-            backup = _backup_context(org, site)
-        changes = apply_data(ctx, out["data"])
-        after = {"объекты": len(ctx.objects), "отходы": len(ctx.wastes),
-                 "справки-акты": len(ctx.waste_acts),
-                 "вещества": len(ctx.pollutants)}
-        lost = {k: (before[k], after[k]) for k in before if after[k] < before[k]}
-        if lost:
-            res["warnings"] = list(res.get("warnings") or []) + [
-                "Записей стало МЕНЬШЕ: " + ", ".join(
-                    f"{k} {b}→{a}" for k, (b, a) in lost.items())
-                + (f". Копия прежних данных: {backup}" if backup else "")]
-        res["lost"] = {k: {"было": b, "стало": a} for k, (b, a) in lost.items()}
-        res["backup"] = backup
-        if changes and org and site:
-            workspace.save_context(org, site, ctx)
-        res["applied"] = changes
+        if not (org and site):
+            _apply_answer(ctx, out["data"], res, "", "")
+            return res
+        try:
+            with site_lock.update(org, site):
+                # прочитал — изменил — записал: база не должна измениться между
+                # чтением ctx и записью ответа (приём, правка в окне, другое окно)
+                if ctx_version(org, site) != version:
+                    res["error"] = CHANGED_WHILE_ASKED
+                    res["changed"] = True
+                    res["warnings"] = list(res.get("warnings") or []) + [CHANGED_WHILE_ASKED]
+                    return res
+                _apply_answer(ctx, out["data"], res, org, site)
+        except site_lock.SiteBusy as e:
+            res.update(error=str(e), busy=True, applied=[])
     return res
+
+
+def _apply_answer(ctx: ReportContext, data: dict, res: dict, org: str, site: str) -> None:
+    """Применить ответ модели к ctx (копия базы до применения, предупреждение
+    о пропавших записях) и записать базу площадки."""
+    from ecodoc.core import workspace
+    before = {"объекты": len(ctx.objects), "отходы": len(ctx.wastes),
+              "справки-акты": len(ctx.waste_acts),
+              "вещества": len(ctx.pollutants)}
+    backup = ""
+    if org and site:
+        # ответ модели ЗАМЕНЯЕТ раздел целиком: усечённый ответ вычистит
+        # позиции, поэтому перед применением откладываем копию данных
+        backup = _backup_context(org, site)
+    changes = apply_data(ctx, data)
+    after = {"объекты": len(ctx.objects), "отходы": len(ctx.wastes),
+             "справки-акты": len(ctx.waste_acts),
+             "вещества": len(ctx.pollutants)}
+    lost = {k: (before[k], after[k]) for k in before if after[k] < before[k]}
+    if lost:
+        res["warnings"] = list(res.get("warnings") or []) + [
+            "Записей стало МЕНЬШЕ: " + ", ".join(
+                f"{k} {b}→{a}" for k, (b, a) in lost.items())
+            + (f". Копия прежних данных: {backup}" if backup else "")]
+    res["lost"] = {k: {"было": b, "стало": a} for k, (b, a) in lost.items()}
+    res["backup"] = backup
+    if changes and org and site:
+        workspace.save_context(org, site, ctx)
+    res["applied"] = changes
 
 
 def _backup_context(org: str, site: str) -> str:

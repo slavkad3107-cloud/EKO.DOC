@@ -1,9 +1,13 @@
-"""Сводная таблица по отходам из справок-актов — «как Справки-2025 у ЛСС».
+"""Сводная таблица по отходам из справок-актов — как сводная «Справки» эколога.
 
-Форма эталона (D:\\S\\..._ЛСС\\2025\\Справки-2025.xls, лист на площадку):
-строки — отходы (Наименование | Код ФККО | Класс | плотность), колонки —
-периоды парами «т | м3», хвост — Вид обращения | Перевозчик | Приёмщик.
-Здесь периоды — месяцы, кварталы и итог за год (у ЛСС были годы).
+Форма эталона (сводная справок по актам, лист на площадку): строки — отходы
+(Наименование | Код ФККО | Класс | плотность), колонки — периоды парами
+«т | м3», хвост — Вид обращения | Перевозчик | Приёмщик. Здесь периоды —
+месяцы, кварталы и итог за год (в эталоне были годы).
+
+Акт-двойник перевозчика, не включённый в суммы, назван примечанием под
+таблицей каждого листа («Примечание: не включено в сумму — …») — масса не
+пропадает молча.
 """
 from __future__ import annotations
 
@@ -11,7 +15,8 @@ from decimal import Decimal
 from pathlib import Path
 
 from ecodoc.core.models import ReportContext
-from ecodoc.core.waste_agg import act_year_month, norm_fkko
+from ecodoc.core.waste_agg import (act_year_month, act_year_quarter, carrier_duplicates,
+                                   carrier_rule, norm_fkko, period_label)
 
 _MONTHS = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн",
            "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"]
@@ -29,9 +34,29 @@ def build_rows(ctx: ReportContext, year=None) -> list[dict]:
     """Свернуть акты в строки сводной: по отходу — массы/объёмы по месяцам.
 
     year — фильтр по году из дат актов (акты без даты включаются всегда,
-    их массы попадают в колонку «без даты» и в итог за год)."""
+    их массы попадают в колонку «без даты» и в итог за год).
+
+    Акт с кварталом без месяца («за 2 квартал 2026» полями или текстом даты —
+    waste_agg.act_year_quarter) идёт в свой квартал, как в матрице периодов
+    (waste_periods) и в движении отходов: его масса и объём — в
+    mass_qonly / vol_qonly по кварталу, mass_q[q] = месяцы квартала +
+    mass_qonly[q] (vol_q так же), в итог за год тоже; mass_nodate /
+    vol_nodate — только акты без месяца и без квартала (было: такой акт
+    ложился в «без даты», а во 2 кв. сводной стоял 0 — две сводные таблицы
+    одной базы расходились по кварталам).
+
+    Акт-двойник перевозчика (waste_agg.carrier_duplicates: без конечного вида
+    обращения, совпадает по коду, массе и периоду с актом полигона) при
+    правиле базы «skip» (waste_agg.carrier_rule) в массы, объёмы и графы
+    обращения/перевозчика/приёмщика не идёт — его масса в carrier_skipped_t
+    строки, сам акт (t, receiver, date, period — waste_agg.period_label, пусто
+    у акта без периода, twin — получатель парного акта) — в carrier_skipped
+    (сомнение «возможно, акт перевозчика», примечание под таблицей сводной)."""
     year = int(year) if year else None
     rows: dict[str, dict] = {}
+    dups = carrier_duplicates(ctx.waste_acts) if carrier_rule(ctx) != "sum" else {}
+    skipped: dict[str, Decimal] = {}
+    skipped_acts: dict[str, list] = {}
     for a in ctx.waste_acts:
         fkko = norm_fkko(a.fkko_code)
         key = fkko or (a.name or "").strip().lower()
@@ -40,12 +65,24 @@ def build_rows(ctx: ReportContext, year=None) -> list[dict]:
         yr, mon = act_year_month(a)
         if year and yr is not None and yr != year:
             continue
+        qtr = act_year_quarter(a)[1]
+        if id(a) in dups:
+            skipped[key] = skipped.get(key, Decimal("0")) + (a.mass or Decimal("0"))
+            per = period_label(a)
+            skipped_acts.setdefault(key, []).append({
+                "t": a.mass or Decimal("0"), "receiver": (a.receiver or "").strip(),
+                "date": str(a.date or "").strip(),
+                "period": "" if per == "без периода" else per,
+                "twin": (dups[id(a)].receiver or "").strip()})
+            continue
         r = rows.setdefault(key, {
             "name": "", "fkko": fkko, "hazard_class": 0,
             "density": Decimal("0"),
             "mass_m": {}, "vol_m": {},          # месяц -> Decimal
+            "mass_qonly": {}, "vol_qonly": {},  # квартал без месяца -> Decimal
             "mass_nodate": Decimal("0"), "vol_nodate": Decimal("0"),
             "operations": [], "carriers": [], "receivers": [],
+            "carrier_skipped_t": Decimal("0"), "carrier_skipped": [],
         })
         if len(a.name or "") > len(r["name"]):
             r["name"] = a.name.strip()
@@ -61,6 +98,9 @@ def build_rows(ctx: ReportContext, year=None) -> list[dict]:
         if mon:
             r["mass_m"][mon] = r["mass_m"].get(mon, Decimal("0")) + mass
             r["vol_m"][mon] = r["vol_m"].get(mon, Decimal("0")) + vol
+        elif qtr:                       # квартал без месяца — в свой квартал
+            r["mass_qonly"][qtr] = r["mass_qonly"].get(qtr, Decimal("0")) + mass
+            r["vol_qonly"][qtr] = r["vol_qonly"].get(qtr, Decimal("0")) + vol
         else:
             r["mass_nodate"] += mass
             r["vol_nodate"] += vol
@@ -69,25 +109,31 @@ def build_rows(ctx: ReportContext, year=None) -> list[dict]:
             v = (val or "").strip()
             if v and v not in r[fld]:
                 r[fld].append(v)
+    for key, m in skipped.items():
+        if key in rows:                 # пара — акт полигона того же кода и периода
+            rows[key]["carrier_skipped_t"] += m
+            rows[key]["carrier_skipped"] += skipped_acts.get(key, [])
     _fill_oos_density(ctx, rows)
     out = sorted(rows.values(), key=lambda r: (r["hazard_class"] or 9,
                                                r["fkko"], r["name"]))
     for r in out:
         r["mass_q"] = {q: sum((r["mass_m"].get(m, Decimal("0"))
                                for m in range(q * 3 - 2, q * 3 + 1)),
-                              Decimal("0")) for q in (1, 2, 3, 4)}
+                              r["mass_qonly"].get(q, Decimal("0"))) for q in (1, 2, 3, 4)}
         r["vol_q"] = {q: sum((r["vol_m"].get(m, Decimal("0"))
                               for m in range(q * 3 - 2, q * 3 + 1)),
-                             Decimal("0")) for q in (1, 2, 3, 4)}
-        r["mass_y"] = sum(r["mass_m"].values(), Decimal("0")) + r["mass_nodate"]
-        r["vol_y"] = sum(r["vol_m"].values(), Decimal("0")) + r["vol_nodate"]
+                             r["vol_qonly"].get(q, Decimal("0"))) for q in (1, 2, 3, 4)}
+        r["mass_y"] = (sum(r["mass_m"].values(), Decimal("0"))
+                       + sum(r["mass_qonly"].values(), Decimal("0")) + r["mass_nodate"])
+        r["vol_y"] = (sum(r["vol_m"].values(), Decimal("0"))
+                      + sum(r["vol_qonly"].values(), Decimal("0")) + r["vol_nodate"])
     return out
 
 
 def _fill_oos_density(ctx: ReportContext, rows: dict) -> None:
     """Строки без плотности получают её из нормативов ООС, и объёмы месяцев
     досчитываются как масса / плотность (эколог 08.09: «нет м³ из ООС, не
-    высчитана плотность»)."""
+    высчитана плотность») — и объёмы кварталов без месяца, и «без даты»."""
     from ecodoc.core.waste_table import oos_densities
     dens = oos_densities(ctx)
     for r in rows.values():
@@ -98,6 +144,9 @@ def _fill_oos_density(ctx: ReportContext, rows: dict) -> None:
         for mon, m in list(r["mass_m"].items()):
             if not r["vol_m"].get(mon) and m:
                 r["vol_m"][mon] = m / rho
+        for q, m in list(r["mass_qonly"].items()):
+            if not r["vol_qonly"].get(q) and m:
+                r["vol_qonly"][q] = m / rho
         if not r["vol_nodate"] and r["mass_nodate"]:
             r["vol_nodate"] = r["mass_nodate"] / rho
 
@@ -105,6 +154,46 @@ def _fill_oos_density(ctx: ReportContext, rows: dict) -> None:
 def _num(v: Decimal):
     """Decimal → float для ячейки; ноль оставляем пустым (как в эталоне)."""
     return float(v) if v else None
+
+
+def _skipped_notes(rows: list[dict]) -> list[str]:
+    """Строки-примечания под таблицей сводной: по каждой строке с актом-
+    двойником перевозчика (carrier_skipped_t > 0) — что не включено в сумму и
+    почему («Примечание: не включено в сумму — «отход» (код): акт перевозчика
+    … 0,35 т — совпадает по коду, массе и периоду с актом полигона …»).
+    Период акта — «от ДД.ММ.ГГГГ» у полной даты, иначе «за сентябрь 2026» /
+    «за 3 кв 2026» / «за 2026 г.» (waste_agg.period_label); у акта без периода
+    — ничего (было: печаталась только дата, у акта с периодом без даты
+    периода в примечании не было)."""
+    from ecodoc.core import num
+
+    def when(a: dict) -> str:
+        per, date = a.get("period") or "", a.get("date") or ""
+        if per and per == date:           # period_label: полная дата — как есть
+            return f" от {per}"
+        if per:
+            return f" за {per} г." if per.isdigit() else f" за {per}"
+        return f" от {date}" if date and "period" not in a else ""
+    out = []
+    for r in rows:
+        if not r.get("carrier_skipped_t"):
+            continue
+        what = f"«{r['name']}»" + (f" ({_fmt_fkko(r['fkko'])})" if r.get("fkko") else "")
+        acts = r.get("carrier_skipped") or []
+        if acts:
+            for a in acts:
+                out.append(
+                    f"Примечание: не включено в сумму — {what}: акт перевозчика"
+                    + (f" «{a['receiver']}»" if a.get("receiver") else "")
+                    + when(a)
+                    + f" {num.doc(a['t'])} т — совпадает по коду, массе и периоду с актом "
+                    + (f"полигона «{a['twin']}»" if a.get("twin") else "полигона")
+                    + "; если это отдельная передача — укажите вид обращения в акте")
+        else:
+            out.append(f"Примечание: не включено в сумму — {what}: акт перевозчика "
+                       f"{num.doc(r['carrier_skipped_t'])} т — совпадает по коду, массе и "
+                       "периоду с актом полигона")
+    return out
 
 
 def build_xlsx(ctx: ReportContext, out_path: str | Path, year=None) -> Path:
@@ -120,14 +209,22 @@ def build_xlsx(ctx: ReportContext, out_path: str | Path, year=None) -> Path:
     base = ["Наименование отхода", "Код отхода (по ФККО)", "Класс опасности",
             "Плотность, т/м³"]
     tail = ["Вид обращения", "Перевозчик", "Приёмщик/полигон"]
+    # «без даты» — только настоящие акты без периода (акт с кварталом без
+    # месяца — в своём квартале); на листе «По месяцам» акты с кварталом без
+    # месяца — отдельной графой, чтобы строка сходилась с ИТОГО
     has_nodate = any(r["mass_nodate"] or r["vol_nodate"] for r in rows)
+    has_qonly = any(any(r["mass_qonly"].values()) or any(r["vol_qonly"].values())
+                    for r in rows)
 
-    def _sheet(name: str, periods: list, mkey: str, vkey: str):
+    def _sheet(name: str, periods: list, mkey: str, vkey: str, qonly: bool = False):
+        qonly = qonly and has_qonly
         ws = wb.create_sheet(name)
         xlsx.merge(ws, "A1:F1", title, bold=True, align="left")
         head = base[:]
         for p_label in periods:
             head += [f"{p_label}, т", f"{p_label}, м³"]
+        if qonly:
+            head += ["квартал без месяца, т", "квартал без месяца, м³"]
         if has_nodate:
             head += ["без даты, т", "без даты, м³"]
         head += ["ИТОГО, т", "ИТОГО, м³"] + tail
@@ -140,14 +237,21 @@ def build_xlsx(ctx: ReportContext, out_path: str | Path, year=None) -> Path:
             for p_i in range(len(periods)):
                 vals += [_num(r[mkey].get(p_i + 1, Decimal("0"))),
                          _num(r[vkey].get(p_i + 1, Decimal("0")))]
+            if qonly:
+                vals += [_num(sum(r["mass_qonly"].values(), Decimal("0"))),
+                         _num(sum(r["vol_qonly"].values(), Decimal("0")))]
             if has_nodate:
                 vals += [_num(r["mass_nodate"]), _num(r["vol_nodate"])]
             vals += [_num(r["mass_y"]), _num(r["vol_y"]),
                      ", ".join(r["operations"]), ", ".join(r["carriers"]),
                      ", ".join(r["receivers"])]
             xlsx.data_row(ws, r_i, vals)
+        # примечание под таблицей: исключённые акты-двойники перевозчика
+        # («принято + отклонено + сомнения = пришло» — масса видна)
+        for n_i, text in enumerate(_skipped_notes(rows), start=len(rows) + 5):
+            xlsx.cell(ws, f"A{n_i}", text, align="left", border=False, wrap=False)
 
-    _sheet("По месяцам", _MONTHS, "mass_m", "vol_m")
+    _sheet("По месяцам", _MONTHS, "mass_m", "vol_m", qonly=True)
     _sheet("По кварталам", ["1 кв", "2 кв", "3 кв", "4 кв"], "mass_q", "vol_q")
     _sheet("За год", [], "mass_m", "vol_m")
     return xlsx.save(wb, Path(out_path))

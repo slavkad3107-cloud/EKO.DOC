@@ -43,6 +43,7 @@ from ecodoc.core.models import Issue
 from ecodoc.core.refdata import oktmo_ref
 from ecodoc.core.money import D
 from ecodoc.core.registry import register
+from ecodoc.reports import _site
 from ecodoc.core.waste_agg import norm_fkko
 from ecodoc.render import xlsx
 from ecodoc.reports.base import Report
@@ -60,8 +61,53 @@ class CadastreSPB(Report):
     title = "Кадастр отходов (СПб)"
     has_xml = False  # сдаётся подписанным Excel, XML-выгрузки нет
 
+    def _merged(self) -> tuple[list, list[dict]]:
+        """Строки Формы 3 — строка на вид отхода (код ФККО), как в 2-ТП
+        (отходы) и отчёте ПЭК: записи одного кода сводятся core/waste_agg.
+        merge_same_code. До ЗП-9 код двух записей печатался двумя строками
+        (масса дубля удвоена молча)."""
+        from ecodoc.core.waste_agg import merge_same_code
+        return merge_same_code(self.ctx.wastes or [])
+
+    def _single_object_reason(self) -> str:
+        # Раздел 2 Формы 1 в шаблоне один, а массы в Форме 3 общие.
+        # Не дублируем их по каждому объекту и не выпускаем как проверенные.
+        from ecodoc.core import nvos
+        rows = _site.objects(self.ctx)
+        if len(rows) < 2:
+            return ""
+        first = rows[0]
+        others = [o.code or o.name or "без кода" for o in rows[1:]
+                  if not first.code or nvos.normalize(o.code) != nvos.normalize(first.code)]
+        if not others:
+            return ""
+        return (f"В Форме 1 указан только объект «{first.code or first.name or '—'}». "
+                f"Остальные объекты ({', '.join(others)}) отдельно не отражены. "
+                "До выпуска кадастра разделите данные по площадкам и сверьте массы отходов.")
+
+    def draft_reasons(self) -> list[str]:
+        """Почему сведения выходят только ЧЕРНОВИК_ (пусто — чистовик): код
+        ФККО записан в перечне несколько раз с одинаковыми данными или с
+        разными классами опасности, либо Форма 1 не охватывает все объекты."""
+        from ecodoc.core.waste_agg import same_code_draft_reasons
+        reasons = same_code_draft_reasons(self._merged()[1])
+        if why := self._single_object_reason():
+            reasons.append(why)
+        return reasons
+
+    def _out_path(self, out_path: Path) -> Path:
+        """Путь файла: при draft_reasons — с префиксом ЧЕРНОВИК_ (уже стоящий
+        не задваивается); вызывающий берёт возвращённый путь."""
+        from ecodoc.core.waste_agg import DRAFT_PREFIX
+        out_path = self._ensure_dir(out_path)
+        if self.draft_reasons() and not out_path.name.startswith(DRAFT_PREFIX):
+            out_path = out_path.with_name(DRAFT_PREFIX + out_path.name)
+        return out_path
+
     def validate(self) -> list[Issue]:
-        issues: list[Issue] = []
+        issues: list[Issue] = _site.issues(self.ctx, warn_skipped=True)
+        if why := self._single_object_reason():
+            issues.append(Issue("warning", "черновик", why))
         o = self.ctx.organization
         if not o.inn:
             issues.append(Issue("error", "ИНН", "не указан ИНН"))
@@ -69,15 +115,40 @@ class CadastreSPB(Report):
             issues.append(Issue("error", "период", "не указан отчётный год"))
         if not self.ctx.wastes:
             issues.append(Issue("error", "отходы", "нет позиций отходов"))
+        # строка Формы 3 — вид отхода: записи одного кода сведены (правило и
+        # слова 2-ТП (отходы), core/waste_agg)
+        from ecodoc.core import waste_agg as _wa
+        issues.extend(_wa.same_code_issues(self._merged()[1]))
+        issues.extend(_wa.class_digit_issues(self.ctx.wastes))
+        # ЗБ-59: должность руководителя в п. 1 Формы 1 — только по данным
+        from ecodoc.core import org_guard
+        title_gap = org_guard.head_title_gap(self.ctx)
+        if title_gap:
+            issues.append(Issue("warning", "должность руководителя",
+                                title_gap + " — в Форме 1 «ФИО руководителя с указанием "
+                                "должности» только ФИО"))
+        # ФИО руководителя (Формы 1 и 5) в родительном падеже — печатается как
+        # в карточке, молча не меняется; пробел — общим правилом падежа
+        from ecodoc.core import approver
+        fio_gap = approver.head_fio(self.ctx, "в сведениях", card=True)[1]
+        if fio_gap:
+            issues.append(Issue("warning", "руководитель", fio_gap))
         if not self._extra_list("accumulation_sites"):
+            # ключ базы — extra.accumulation_sites; поля в окне нет — словами
+            # (core/places.json_place, ЗП-10 GEN9-3)
+            from ecodoc.core import places
             issues.append(Issue("warning", "места накопления",
-                                "нет данных о местах накопления отходов "
-                                "(extra.accumulation_sites) — Форма 2 уйдёт в Комитет "
-                                "пустой; в принятых отчётах она заполнена (описание "
-                                "места, вместимость т/м³, перечень отходов, способ "
-                                "накопления)"))
+                                "нет данных о местах накопления отходов — Форма 2 уйдёт "
+                                "в Комитет пустой; в принятых отчётах она заполнена "
+                                "(описание места, вместимость т/м³, перечень отходов, "
+                                "способ накопления): загрузите раздел ООС с перечнем мест "
+                                "накопления (вкладка ЗАГРУЗКА) либо "
+                                + places.json_place(
+                                    "места накопления отходов",
+                                    '"accumulation_sites": [{"description": "…", '
+                                    '"capacity_t": "т", "wastes": [{"fkko": "код ФККО"}]}]')))
         from ecodoc.core.nvos import subject_code
-        regions = {subject_code(ob.region_code) for ob in self.ctx.objects if ob.region_code}
+        regions = {subject_code(ob.region_code) for ob in _site.objects(self.ctx) if ob.region_code}
         if regions and not (regions & _REGIONS):
             issues.append(Issue("warning", "регион",
                                 "объекты вне СПб/ЛО — проверьте, требуется ли региональный "
@@ -86,16 +157,27 @@ class CadastreSPB(Report):
         # страница Комитета); без него сведения по п. 27 Порядка «считаются не
         # представленными» — поэтому error, а не warning. Для объектов в ЛО
         # (region_code 47) форма Комитета СПб не сдаётся — там не проверяем.
-        ob = self.ctx.objects[0] if self.ctx.objects else None
-        if ob is not None and subject_code(ob.region_code or "") in ("", "78") \
-                and not self._district(ob):
-            issues.append(Issue("error", "район",
-                                "в п. 2.2 Формы 1 не определён район Санкт-Петербурга "
-                                "(бланк: адрес объекта «с указанием района "
-                                "Санкт-Петербурга»; по п. 27 Порядка сведения без "
-                                "района считаются не представленными) — добавьте "
-                                "«<Название> район» в адрес объекта или укажите "
-                                "extra.district"))
+        ob = next(iter(_site.objects(self.ctx)), None)
+        if ob is not None and subject_code(ob.region_code or "") in ("", "78"):
+            district, how = self._district_info(ob)
+            code = re.sub(r"\D", "", str(ob.oktmo or ""))
+            if not district:
+                why = (f"по ОКТМО объекта {code} район не определяется — проверьте ОКТМО "
+                       f"или добавьте" if code else "добавьте")
+                issues.append(Issue("error", "район",
+                                    "в п. 2.2 Формы 1 не определён район Санкт-Петербурга "
+                                    "(бланк: адрес объекта «с указанием района "
+                                    "Санкт-Петербурга»; по п. 27 Порядка сведения без "
+                                    f"района считаются не представленными) — {why} "
+                                    "«<Название> район» в адрес объекта"))
+            elif how == "oktmo" and self._oktmo_unconfirmed(ob):
+                # ПЛ-35: район выведен из ОКТМО, который программа подобрала
+                # сама (extra.oktmo_auto, status «picked») — печатается, но
+                # основание показано: подтвердить код может только эколог
+                issues.append(Issue("warning", "район",
+                                    f"район {district} определён по ОКТМО {code}, "
+                                    f"подобранному автоматически, — подтвердите ОКТМО "
+                                    f"объекта"))
         year_next = (self.ctx.period.year + 1) if self.ctx.period.year else "след."
         issues.append(Issue("warning", "срок",
                             f"срок подачи — не позднее 31 марта {year_next} по каждому "
@@ -111,7 +193,7 @@ class CadastreSPB(Report):
         raise NotImplementedError("Кадастр СПб сдаётся подписанным Excel, XML нет")
 
     def render_print(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
         wb = xlsx.new_workbook()
         self._form1(wb)
         self._form2(wb)
@@ -124,7 +206,7 @@ class CadastreSPB(Report):
     def _form1(self, wb):
         ws = wb.create_sheet("Форма 1")
         o = self.ctx.organization
-        ob = self.ctx.objects[0] if self.ctx.objects else None
+        ob = next(iter(_site.objects(self.ctx)), None)
         xlsx.widths(ws, {"A": 2, "B": 6, "C": 48, "D": 55})
         xlsx.cell(ws, "D1", "Форма 1", border=False, bold=True, align="right")
         xlsx.cell(ws, "C3", "Сведения об индивидуальном предпринимателе/юридическом лице",
@@ -133,8 +215,12 @@ class CadastreSPB(Report):
         xlsx.merge(ws, "C5:D5",
                    "Общие сведения об индивидуальном предпринимателе, юридическом лице",
                    bold=True, fill=True, align="left")
-        director = (f"{o.director_position}\n{o.director_name}".strip()
-                    if o.director_name else o.director_position)
+        # ЗБ-59: должность по данным (org_guard.head_title_for: у ИП —
+        # «Индивидуальный предприниматель», не умолчание карточки «Генеральный
+        # директор»; по данным не известна — одно ФИО, пробел в validate()),
+        # ФИО — head_fio (у ИП без руководителя — из наименования)
+        from ecodoc.core import org_guard
+        director = "\n".join(x for x in (org_guard.head_title_for(self.ctx), o.head_fio) if x)
         rows1 = [
             ("1.1", "ИНН", o.inn),
             ("1.2", "ОГРН/ОГРНИП", o.ogrn),
@@ -289,7 +375,7 @@ class CadastreSPB(Report):
         for rec in self._extra_list("waste_receivers"):
             receivers.setdefault(norm_fkko(rec.get("fkko")), rec)
         r = 13
-        for n, w in enumerate(self.ctx.wastes, 1):
+        for n, w in enumerate(self._merged()[0], 1):   # строка — вид отхода (код ФККО)
             tko = _tko_mass(w, receivers)
             recv = _num(D(w.transferred) - D(tko))
             rec = receivers.get(norm_fkko(getattr(w, "fkko_code", "")))
@@ -458,29 +544,68 @@ class CadastreSPB(Report):
 
     # --- вспомогательное ---
     def _district(self, ob) -> str:
-        """Район Санкт-Петербурга объекта для п. 2.2 Формы 1 (пусто — не определён).
+        """Район Санкт-Петербурга объекта для п. 2.2 Формы 1 (пусто — не
+        определён); источники — _district_info."""
+        return self._district_info(ob)[0]
+
+    def _district_info(self, ob) -> tuple[str, str]:
+        """(район, откуда): «manual» | «address» | «oktmo_ref» | «oktmo»;
+        («», «») — не определён.
 
         Источники по порядку: extra['district'] (ручное указание эколога),
         «<Название> район»/«р-н» в адресе объекта, запись справочника
         data/oktmo_ref.json с тем же ОКТМО, где в value назван район (напр.
-        «Санкт-Петербург, Приморский р-н (Богатырский пр.)»). ОКТМО СПб кодирует
-        муниципальные округа (40 3xx 000), а не районы, поэтому таблицы
-        «ОКТМО → район» здесь нет — её не из чего проверить."""
+        «Санкт-Петербург, Приморский р-н (Богатырский пр.)»), затем справочник
+        районов data/spb_districts.json (Закон СПб от 25.07.2005 № 411-68: район
+        → входящие в него муниципальные образования; ОКТМО СПб кодирует МО
+        40 3xx 000, а не районы) — parsers.oktmo.spb_district_of: «40382000»
+        (МО Народный) → «Невский» (ПЛ-35, P3-12). ОКТМО вне раздела 40 / пусто —
+        район не определён. В базу район не пишется, адрес объекта не меняется."""
         e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
         manual = str(e.get("district") or "").strip()
         if manual:
-            return _district_name(manual) or manual
+            return _district_name(manual) or manual, "manual"
         found = _district_name(ob.address or "")
         if found:
-            return found
+            return found, "address"
         code = str(ob.oktmo or "").strip()
         if code:
             for rec in oktmo_ref().values():
                 if isinstance(rec, dict) and str(rec.get("oktmo") or "") == code:
                     found = _district_name(str(rec.get("value") or ""))
                     if found:
-                        return found
-        return ""
+                        return found, "oktmo_ref"
+            try:
+                from ecodoc.parsers.oktmo import spb_district_of
+                found = spb_district_of(code)
+            except Exception:           # справочника нет / битый — как без него
+                found = ""
+            if found:
+                return found, "oktmo"
+        return "", ""
+
+    def _oktmo_unconfirmed(self, ob) -> bool:
+        """ОКТМО объекта подобран программой и не подтверждён: пометка
+        extra.oktmo_auto этого объекта (ярлык intake._object_label) со status
+        «picked» и тем же кодом (подтверждение в GUI ставит «confirmed»)."""
+        e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
+        marks = e.get("oktmo_auto")
+        if not isinstance(marks, list):
+            return False
+        try:
+            from ecodoc.intake.intake import _object_label
+            label = _object_label(ob)
+        except Exception:
+            label = (ob.code or ob.name or ob.address or "объект")[:80]
+        code = re.sub(r"\D", "", str(ob.oktmo or ""))
+        for m in marks:
+            if not isinstance(m, dict) or m.get("object") != label:
+                continue
+            if m.get("status") != "picked" or m.get("source") == "user":
+                return False
+            mcode = re.sub(r"\D", "", str(m.get("oktmo") or ""))
+            return not mcode or mcode == code
+        return False
 
     def _address_with_district(self, ob) -> str:
         """Адрес объекта с районом в скобках, как в принятом отчёте

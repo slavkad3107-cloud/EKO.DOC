@@ -92,6 +92,10 @@ def fill_by_labels(ws, pairs: dict, offset: int = 1) -> list[str]:
 def save_as(wb, out_path: str | Path) -> Path:
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    # малые массы без экспоненты в формате «Общий» (ПЛ-226, точечная правка
+    # зоны NUM волны ЗП-2; то же, что render.xlsx.save)
+    from ecodoc.core import num
+    num.xlsx_plain(wb)
     wb.save(out)
     return out
 

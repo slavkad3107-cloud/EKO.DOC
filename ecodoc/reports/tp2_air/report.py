@@ -1,10 +1,12 @@
 """Форма № 2-ТП (воздух) — сведения об охране атмосферного воздуха. Годовая,
-за 2025 — до 22.01.2026, электронно с УКЭП через ЛКПП РПН. Код ОКУД 0609012.
-Действующий НПА — Приказ Росстата от 08.11.2018 № 661 (не заменён; текст с
+не позднее 22 января года, следующего за отчётным, электронно с УКЭП через
+«Личный кабинет» Росприроднадзора (п. 2, 3, 9 Указаний). Код ОКУД 0609012.
+Бланк за 2018–2025 годы — Приказ Росстата от 08.11.2018 № 661 (текст с
 Указаниями и приложением — rpn.gov.ru, файл «Приказ Росстата N 661 Отчёт
 2-ТП (воздух) с указаниями.rtf»).
 
-Структура (по бланку — ПЯТЬ разделов): Титул (адресная часть: наименование,
+С 2026 года используется № 589 (edition589.py и output589.py).
+Структура № 661 (по бланку — ПЯТЬ разделов): Титул (адресная часть: наименование,
 почтовый адрес, ОКУД 0609012 / ОКПО / ОГРН / ИНН, реквизит приказа)
 + Раздел 1 «Выбросы ЗВ в атмосферу, их очистка и утилизация» — строки 101-109,
 графы бланка СТРОГО: А номер строки / 1 код ЗВ / Б вещество / 2 выбрасывается
@@ -22,33 +24,103 @@
 
 По п. 14 и 17 Указаний форма заполняется ОТДЕЛЬНО ПО КАЖДОМУ ОНВ: в шапке
 каждого раздела — код ОНВ, в Разделе 1 дополнительно ОКТМО ОНВ и ОКВЭД2.
-Коды берутся из ctx.objects[0]; вещества в модели к объектам не привязаны,
+Коды берутся из первого объекта на учёте НВОС (ни одного на учёте — из
+первого объекта базы; ЗП-6, H-R2); вещества в модели к объектам не привязаны,
 поэтому при нескольких ОНВ программа не делит массы сама, а предупреждает
 (validate) — второй комплект нужно формировать отдельной базой.
 
-Данные — из ctx.pollutants (medium=air): всего выброшено = норматив+лимит+
-сверх (гр. 7). Внутренние ключи граф исторические и НЕ совпадают с номерами
-граф бланка (переименование сломало бы сохранённые переопределения):
-g1 отходит (только XML) / g2 без очистки = гр.2 / g7 от организованных = гр.3
-/ g3 на очистные = гр.4 / g4 уловлено = гр.5 / g5 утилизировано = гр.6 /
-g6 выброшено = гр.7. Переопределения — ctx.extra['tp2_air']['cleaning'] =
-{"104": {"g3": т, ..., "g7": т}}. Гр.3 бланка (g7) программа НЕ выдумывает:
-без ввода печатается прочерк, а validate() предупреждает. Источники —
-extra['tp2_air']['sources'] = {"total": N, "organized": N, "allowed": т,
-"fact": т, "pdv": {те же 4 ключа — строка 302}, "vsv": {… — строка 303}}.
-Мероприятия Раздела 4 — extra['tp2_air']['measures'] =
-[{"production", "name", "group", "done", "spent_year", "spent_prev",
-"cut_expected", "cut_fact"}, …] (в бланке 5 строк — 401-405). Разбивка
-Раздела 5 — extra['tp2_air']['groups'] = {"502": {"fuel": т, "tech": т}};
-по Указаниям сумма fuel+tech строк 501-504 равна гр.7 строк 102/104/105/106.
-Классификация кода ЗВ в строку 102-109 — приближённая (по коду/названию),
-проверьте отнесение веществ к группам."""
+Данные (ЗА-52, ИНВ-4 плана 1.13): вещества и массы — ОДНА сводка выбросов на
+все документы базы, air_inventory.substance_totals (Σ т по источникам
+отчётной стадии — те же, что в табл. 1 и 4.4.1 инвентаризации, НДВ,
+программе ПЭК и XML <Выбросы> отчёта ПЭК), без групп суммации 6xxx. Раньше
+форма брала ctx.pollutants как есть: на базе объекта А с веществами
+другой стадии (2704 «Бензин» без ИЗАВ стройки и 0401 — дубль керосина) итог
+стр. 101/301 был 2,443427 т при 2,421021 т во всех остальных документах.
+Что из вкладки ВЫБРОСЫ в сводку не вошло (вещества без источника отчётной
+стадии, 0401-дубль, группы суммации, повторная запись того же вещества,
+строка без кода и названия), где сводка взяла массу вкладки или Σ
+источников расходится с ней — предупреждения validate() теми же словами,
+что у инвентаризации и отчёта ПЭК (_summary_issues, _tab_diff_issues).
+
+Внутренние ключи граф исторические и НЕ совпадают с номерами граф бланка
+(переименование сломало бы сохранённые переопределения): g1 отходит (только
+XML) / g2 без очистки = гр.2 / g7 от организованных = гр.3 / g3 на очистные
+= гр.4 / g4 уловлено = гр.5 / g5 утилизировано = гр.6 / g6 выброшено = гр.7.
+Значение None — прочерк («знак отсутствия явления», п. 17 Указаний). Графы
+считаются по источникам отчётной стадии (air_inventory.sources):
+  * гр.7 — Σ сводки; гр.2 — то, что выброшено минуя ГОУ; гр.3 — его часть от
+    организованных ИЗАВ (0001–5999 по Порядку № 871; у вещества без разбивки
+    по источникам — прочерк и предупреждение; ИЗАВ, тип которого не определён
+    — _src_org, — организованным по умолчанию НЕ считается: гр.3 строки
+    прочерком, источник назван; итоги 101 / 103 гр.3 при этом — Σ только
+    заполненных строк, о неполной сумме говорят validate() и титул);
+  * гр.4/гр.5 — только по веществам ИЗАВ, на которых стоит ГОУ с этим
+    веществом (air_inventory.gou_list: extra.air_inventory.gou[] с № ИЗАВ и
+    перечнем pollutants, поле gou источника): поступило = выброс после ГОУ /
+    (1 − КПД), уловлено = поступило − выброс; КПД — refdata.
+    gou_efficiency_value (фактический, иначе проектный); ГОУ без № ИЗАВ —
+    ко всему выбросу вещества, как табл. 3.7 инвентаризации; гр.6 — только
+    ручной ввод. Нет очистных установок — в гр. 4–6 прочерк (п. 18). ГОУ,
+    не отнесённая ни к одному выбросу (нет такого ИЗАВ, нет кодов веществ),
+    названа в validate() с причиной (gou_unused), а не пропадает молча.
+    Уловленное копится ПО КАЖДОЙ ГОУ отдельно: установка без КПД даёт в
+    гр.4 свой выброс (поступило = выброс) и ничего в гр.5, установка с
+    известным КПД на том же веществе — своё уловленное (гр.7 = гр.2 + гр.4
+    − гр.5 сходится и в смешанном случае). Графы 4–5 — РАСЧЁТ, а п. 18
+    Указаний требует фактически уловленное: validate() называет каждую ГОУ,
+    её КПД (фактический / взят проектный / похож на долю) и числа расчёта.
+Ручные данные — ctx.extra['tp2_air']['cleaning'] = {"104": {"g3": т, ...,
+"g7": т}} — главнее расчёта (по строке; «-» — прочерк).
+
+Значность (п. 18–20 Указаний: тонны с тремя знаками; арифметические
+контроли Указаний 1–3, 10, 11 проверяются по НАПЕЧАТАННЫМ числам): масса
+каждого вещества округляется до 0,001 т, строки разделов 1 и 2 — суммы
+округлённых масс, итоги 103 = Σ 104–109, 101 = 102 + 103, стр. 301 гр. 4 =
+стр. 101 гр. 7 — суммы напечатанного. Для увязки округления остальных
+веществ применяется метод наибольших остатков (_fit). Каждое отклонение
+от обычного округления показано в validate() и на титуле. В Excel
+стр. 101 гр. 7 и стр. 301 гр. 4 сохраняют полную сумму с учётом пересчёта
+(показ — три знака). Исходная сумма по веществам приведена отдельно.
+Стр. 106 «оксиды азота (в пересчёте на NO2)»: для № 661 (2018–2025)
+п. 18 Указаний требует MNOx = MNO2 + 1,53·MNO. Пересчёт производится
+до округления по всем графам формы. В исходной сводке, ПЭК и проверке
+применимости по-прежнему используются исходные массы.
+
+Источники — extra['tp2_air']['sources'] = {"total": N, "organized": N,
+"allowed": т, "fact": т, "pdv": {те же 4 ключа — строка 302}, "vsv": {… —
+строка 303}}; стр. 301 гр. 4 по умолчанию = стр. 101 гр. 7. Мероприятия
+Раздела 4 — extra['tp2_air']['measures'] = [{"production", "name", "group",
+"done", "spent_year", "spent_prev", "cut_expected", "cut_fact"}, …] (в бланке
+5 строк — 401-405). Разбивка Раздела 5 — extra['tp2_air']['groups'] =
+{"502": {"fuel": т, "tech": т}}; по Указаниям сумма fuel+tech строк 501-504
+равна гр.7 строк 102/104/105/106. Отнесение вещества к строке 102 «твердые»
+— по справочнику агрегатного состояния (refdata.air_state, как «в т. ч.
+твердых» инвентаризации), газы по строкам 104-109 — по коду/названию
+(приближённо, проверьте отнесение веществ к группам); коды из контроля 13
+Указаний (_LOS_CODES: бензин 2704, бутан, бензол, толуол, ксилол, фенол,
+ацетон…) — в строку 108 «ЛОС»; строка 104 — только диоксид серы
+(сероводород 0333 — в 109, иначе контроль 10 считал бы его дважды).
+
+Применимость (core/applicability, порог 5/10 т): «не требуется» — форма всё
+равно собирается справочно с тем же итогом; в книге первым листом
+«ВНИМАНИЕ» (как штамп gui/server.stamp_not_required), в XML — элемент
+<Применимость>; итог по сводке — на титуле и в XML <ИтогВыбросов>. Тексты,
+которые идут в САМ документ (титул «Справочно: …», штамп, XML), — числа с
+запятой и без названий вкладок / ключей программы (_doc_text, _threshold_note,
+_total_text, _org_gap_text); ключи extra.* — только в validate(). Оба файла
+(xlsx и xml) получают префикс НЕ_ТРЕБУЕТСЯ_ (правило волны: штамп и префикс
+на все файлы документа; с черновиком — НЕ_ТРЕБУЕТСЯ_ЧЕРНОВИК_, как ждёт
+server.drop_stale_not_required) — render_print / render_xml возвращают
+фактический путь; чекер выдачи (tools/check_txs._PFX) оба префикса знает."""
 from __future__ import annotations
 
-from decimal import Decimal
+import re
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 from lxml import etree
+from openpyxl.styles import Alignment, Font
 
 from ecodoc.core.models import Issue, Medium
 from ecodoc.core.money import D
@@ -63,7 +135,7 @@ _ORDER = "Приказ Росстата: Об утверждении формы 
 
 # Строки Раздела 1 по бланку № 661: номер строки → (код ЗВ графы 1, текст
 # графы Б дословно по бланку). Код строки 106 — 0012 (агрегат «оксиды азота
-# в пересчёте на NO2» по форме), а НЕ 0301 (это код вещества «азота диоксид»
+# в пересчете на NO2» по форме), а НЕ 0301 (это код вещества «азота диоксид»
 # из перечня ПДК) — входные 0301/0304 лишь классифицируются в эту строку.
 _SECT1_ROWS = {
     101: ("0001", "Всего (102 + 103)"),
@@ -78,13 +150,44 @@ _SECT1_ROWS = {
 }
 # Детальные строки (итоговые 101 и 103 считаются из них автоматически).
 _SECT1_DETAIL = (102, 104, 105, 106, 107, 108, 109)
+_SECT1_GAS = (104, 105, 106, 107, 108, 109)
+# Внутренние ключи граф Раздела 1 (см. докстринг модуля).
+_KEYS = ("g1", "g2", "g3", "g4", "g5", "g6", "g7")
 # Строки Раздела 1, вещества которых в Раздел 2 НЕ попадают (сноска <2>
 # к Разделу 2 бланка: «кроме диоксида серы, оксида углерода и оксидов азота»).
 _SECT2_EXCLUDED_ROWS = (104, 105, 106)
+# Контроль 13 Указаний («Арифметические и логические контроли», раздел 2):
+# «гр. 2 по кодам [0402, …, 2756] ≤ стр. 108 гр. 7» — выброс этих веществ
+# Перечня в разделе 2 не может превышать строку 108 «ЛОС» раздела 1, то есть
+# форма относит их к ЛОС (знак «≤» в официальном rtf — картинка MathType,
+# символ 0xA3 шрифта Symbol). Бензин 2704, бутан 0402, бензол 0602 и др.
+# раньше уходили в строки 107 / 109 — контроль 13 в ЛК не сошёлся бы.
+_LOS_CODES = frozenset((
+    "0402", "0403", "0404", "0408", "0409", "0502", "0524", "0602", "0616", "0620",
+    "0621", "0627", "0708", "0801", "0803", "0808", "0856", "0906", "1051", "1052",
+    "1054", "1069", "1071", "1105", "1210", "1240", "1301", "1325", "1401", "1405",
+    "1508", "1512", "1530", "1551", "1555", "1715", "1730", "1819", "1868", "1905",
+    "2001", "2031", "2034", "2117", "2119", "2418", "2425", "2704", "2735", "2738",
+    "2748", "2756"))
 # Код «другие вещества» Раздела 2 (п. 19 Указаний: для веществ вне Перечня
 # указывается код 8888, выброс по ним приводится суммарно).
 _OTHER_CODE = "8888"
 _OTHER_NAME = "Другие специфические вещества"
+
+# п. 18 Указаний: MNOx (в пересчёте на NO2) = MNO2 + 1,53·MNO
+NOX_NO_FACTOR = Decimal("1.53")
+# Значность формы — тонны с тремя знаками (п. 18–20 Указаний): массы веществ
+# округляются до 0,001 т (_fit), строки и итоги — суммы напечатанного; сверки
+# с точной Σ сводки — с допуском в половину последнего знака
+_MASS_FORMAT = "0.000"
+_Q3 = Decimal("0.001")
+_TOL = Decimal("0.0005")
+_Q = Decimal("1e-10")          # точность промежуточных масс (как XML отчёта ПЭК)
+# вкладка ВЫБРОСЫ против сводки по одному веществу: меньше половины шестого
+# знака (массы базы — до 6–7 знаков) расхождением не считается
+_EPS = Decimal("0.0000005")
+# первый лист книги со штампом «не требуется» — как gui/server.STAMP_SHEET
+STAMP_SHEET = "ВНИМАНИЕ"
 
 # Перечень специфических загрязняющих веществ, данные о выбросах которых
 # подлежат первоочередному отражению в Разделе 2 — приложение к Указаниям
@@ -216,6 +319,86 @@ _SECT3_ROWS = (
     (303, "временно согласованного выброса (ВСВ)", "vsv"),
 )
 
+#: префикс файла, который выпускается только черновиком (К1: печатаемые
+#: реквизиты организации не подтверждены — core/org_guard); тот же, что у
+#: отчёта ПЭК (reports/pek.DRAFT_PREFIX) и генераторов «Разработки»
+DRAFT_PREFIX = "ЧЕРНОВИК_"
+#: префикс файлов формы, которая объекту не нужна (core/applicability:
+#: applicable is False) — тот же, что gui/server.NOT_REQUIRED_PREFIX; стоит
+#: первым: «НЕ_ТРЕБУЕТСЯ_ЧЕРНОВИК_<имя>»
+NOT_REQUIRED_PREFIX = "НЕ_ТРЕБУЕТСЯ_"
+# Поля карточки организации, которые печатает форма: титул (наименование,
+# почтовый адрес, ОКПО, ОГРН, ИНН) и XML <Респондент> (+ ОКВЭД; он же — ОКВЭД2
+# ОНВ, когда у объекта своего нет). ОКТМО страж не проверяет.
+_ORG_FIELDS = ("name", "address", "inn", "ogrn", "okpo", "okved")
+# запись о сбое самого стража (не реквизит) — как ndv_project.GUARD_FIELD
+_GUARD_FIELD = "*"
+
+# Основа данных формы — словами для титула, штампа и XML
+_BASIS = ("сводка выбросов по источникам отчётной стадии — та же, что в отчёте по "
+          "инвентаризации выбросов, проекте НДВ, программе ПЭК и отчёте ПЭК")
+
+# Текст core/applicability для САМОГО документа (титул, штамп, XML): до волны
+# ЗБ (Х-43) основание применимости приходило с десятичной точкой («валовый
+# выброс 3.665 т/год») и подсказкой с внутренним ключом программы («укажите
+# extra.construction_months или даты РНС»); теперь сам модуль пишет числа с
+# запятой и подсказку словами, а перевод остаётся сторожем — в документе числа
+# с запятой, ключей программы нет. В validate() ключей базы тоже нет (ЗП-10,
+# GEN9-3): место ввода — словами окна, у настроек без поля в окне —
+# core/places.json_place (константы *_PLACE ниже). Даты «08.11.2018» точку
+# сохраняют.
+_DEC_POINT = re.compile(r"(?<![\d.,])(\d+)\.(\d+)(?!\.?\d)")
+_KEY_HINTS = (("укажите extra.construction_months или даты РНС",
+               "укажите срок строительства или даты разрешения на строительство"),)
+_KEY_IN_BRACKETS = re.compile(r"\s*\([^()]*\bextra[.\[][^()]*\)")
+
+
+def _json_place(what: str, sample: str) -> str:
+    from ecodoc.core import places
+    return places.json_place(what, sample)
+
+
+# места ввода для предупреждений validate() — словами (ЗП-10, GEN9-3); ключи
+# базы — в комментариях: extra['tp2_air']['cleaning'][<строка>] (g2…g7),
+# extra['tp2_air']['sources'] (total, organized, allowed, fact; pdv / vsv),
+# extra.tp2_air.threshold, extra.air_inventory.gou[] (izav, pollutants,
+# eff_actual, eff_design), extra.air_inventory.has_gou,
+# extra.emission_sources[] (kind, pollutants), extra.construction_months,
+# extra.air_fact_confirmed
+CLEANING_PLACE = _json_place("ручные данные строки раздела 1 формы 2-ТП (воздух)",
+                             '"tp2_air": {"cleaning": {"<строка>": {"g7": "т"}}}')
+SOURCES_PLACE = _json_place("сведения об источниках выбросов для раздела 3 формы 2-ТП (воздух)",
+                            '"tp2_air": {"sources": {"total": 0, "organized": 0}}')
+SOURCES_PERMIT_PLACE = _json_place(
+    "источники с нормативами ПДВ / ВСВ для строк 302 / 303 формы 2-ТП (воздух)",
+    '"tp2_air": {"sources": {"pdv": {"total": 0, "organized": 0, "allowed": 0, "fact": 0}}}')
+THRESHOLD_PLACE = _json_place("порог применимости 2-ТП (воздух) по сводке выбросов",
+                              '"tp2_air": {"threshold": "summary"}')
+GOU_PLACE = _json_place("газоочистные установки (№ ИЗАВ, очищаемые вещества, эффективность)",
+                        '"air_inventory": {"gou": [{"izav": "0001", "pollutants": ["0301"], '
+                        '"eff_actual": 90}]}')
+SOURCE_KIND_PLACE = _json_place("тип источника выбросов (организованный / неорганизованный)",
+                                '"emission_sources": [{"number": "0001", '
+                                '"kind": "организованный"}]')
+CONSTRUCTION_PLACE = _json_place("срок строительства, мес.", '"construction_months": 12')
+AIR_FACT_PLACE = _json_place("признак «проектные массы выбросов приняты как фактические»",
+                             '"air_fact_confirmed": true')
+#: источники выбросов отчётной стадии — из отчёта об инвентаризации
+INVENTORY_WORDS = "отчёту об инвентаризации выбросов (загружается во вкладке ЗАГРУЗКА)"
+
+
+def _doc_text(text) -> str:
+    """Текст применимости (core/applicability.check / warning_for) в виде,
+    годном для документа: «3.665 т/год» → «3,665 т/год»; известная подсказка
+    с ключом базы — словами, прочие скобки с ключами программы убраны.
+    Только для текста применимости: десятичная точка меняется в любом числе
+    «цифры.цифры» (кроме дат), код вида «23.61» она бы тоже перевела."""
+    s = str(text or "")
+    for key, words in _KEY_HINTS:
+        s = s.replace(key, words)
+    s = _KEY_IN_BRACKETS.sub("", s)
+    return _DEC_POINT.sub(r"\1,\2", s)
+
 
 @register
 class TP2Air(Report):
@@ -225,22 +408,365 @@ class TP2Air(Report):
     def _extra(self) -> dict:
         return self.ctx.extra.get("tp2_air", {}) if isinstance(self.ctx.extra, dict) else {}
 
-    def _air(self):
-        """Вещества воздуха БЕЗ групп суммации.
+    # ---- база формы: одна сводка выбросов на все документы (ЗА-52) -------
+    def _summary(self) -> list[dict]:
+        """Вещества сводки с массами и раскладкой по графам (summary_rows) —
+        один расчёт на экземпляр формы (validate и обе выгрузки)."""
+        if getattr(self, "_summary_cache", None) is None:
+            self._summary_cache = summary_rows(self.ctx)
+        return self._summary_cache
+
+    def _air(self) -> list[dict]:
+        """Вещества формы — сводка БЕЗ групп суммации.
 
         Коды 6xxx — это группы суммации («азота диоксид + серы диоксид»), а не
         отдельные вещества: их массы уже учтены в составляющих, и включение
         группы в отчёт даёт двойной счёт."""
-        from ecodoc.core import sanitize
-        return [p for p in self.ctx.pollutants
-                if p.medium == Medium.AIR and not sanitize.is_sum_group(p.code)]
+        return [r for r in self._summary() if not r["sum_group"]]
 
-    def _sum_groups(self):
+    def _sum_groups(self) -> list[dict]:
+        """Группы суммации — из сводки, из вкладки ВЫБРОСЫ и из веществ
+        источников (по коду один раз). Сводка инвентаризации групп больше не
+        несёт (волна ЗБ, зона B3, Х-45: air_inventory._aggregate их в сводку не
+        берёт и перечисляет в summary_notes()['groups']) — группа, записанная
+        только у источника, берётся оттуда, чтобы форма её назвала."""
         from ecodoc.core import sanitize
-        return [p for p in self.ctx.pollutants
-                if p.medium == Medium.AIR and sanitize.is_sum_group(p.code)]
+        from ecodoc.development import air_inventory as ai
+        out = {r["code"]: {"code": r["code"], "name": r["name"]}
+               for r in self._summary() if r["sum_group"]}
+        for p in self.ctx.pollutants:
+            if p.medium == Medium.AIR and sanitize.is_sum_group(p.code):
+                out.setdefault(_code(p.code), {"code": _code(p.code), "name": p.name or ""})
+        for g in ai.summary_notes(self.ctx).get("groups") or []:
+            out.setdefault(_code(g.get("code")), {"code": _code(g.get("code")),
+                                                  "name": str(g.get("name") or "")})
+        return list(out.values())
+
+    def _total(self) -> Decimal:
+        """Σ исходных масс, без пересчёта NO: ПЭК, инвентаризация, сверка."""
+        return sum((r["t"] for r in self._air()), Decimal("0"))
+
+    def _no_661(self) -> Decimal:
+        """Масса NO, подлежащая пересчёту по п. 18 № 661 (отчёты за 2018–2025)."""
+        if not 2018 <= int(self.ctx.period.year or 0) <= 2025:
+            return Decimal(0)
+        return sum((r["t"] for r in self._air() if r["code"] == "0304"), Decimal(0))
+
+    def _form_total_661(self) -> Decimal:
+        """Итог по сводке для бланка № 661, до округления и ручных поправок."""
+        return self._total() + self._no_661() * (NOX_NO_FACTOR - 1)
+
+    def _form_rows_661(self) -> list[dict]:
+        """Печатные данные № 661. Не меняем ни одну запись исходной сводки.
+
+        0304 учитываем один раз. Сначала пересчитываем и складываем массы
+        NO и NO₂, затем округляем строку 106 как единое целое. Её число
+        защищено от изменения при увязке округления остальных строк.
+        """
+        if not self._no_661():
+            return self._air()
+        if getattr(self, "_rows_cache_661", None) is not None:
+            return self._rows_cache_661
+        nitrogen = []
+        others = []
+        for source in self._air():
+            r = source.copy()
+            if r["row"] != 106:
+                others.append(r)
+                continue
+            if r["code"] == "0304":
+                for key in ("t", "raw", "org", "out", "inc", "caught"):
+                    if r[key] is not None:
+                        r[key] *= NOX_NO_FACTOR
+            nitrogen.append(r)
+        # Для графы 3 нужна полная разбивка выброса без очистки.
+        combined = {"row": 106, "code": "0012", "name": "Оксиды азота",
+                    "sum_group": False, "untyped": {}}
+        for key in ("t", "raw", "out", "inc", "caught"):
+            combined[key] = sum((r[key] for r in nitrogen), Decimal(0))
+        unknown = any(r["raw"] and (r["org"] is None or r["untyped"]) for r in nitrogen)
+        combined["org"] = None if unknown else sum((r["org"] or 0 for r in nitrogen), Decimal(0))
+        _fit([combined])
+        _fit(others, target=_r3(self._form_total_661()) - combined["p_t"])
+        self._rows_cache_661 = [*others, combined]
+        return self._rows_cache_661
+
+    def _anchor(self, printed):
+        """Сохраняем в Excel точный итог формы, когда его округление совпадает
+        с числом строки 101 или 301. Ручной итог остаётся введённым числом."""
+        if isinstance(printed, Decimal) and self._air() and printed == _r3(self._form_total_661()):
+            return self._form_total_661()
+        return printed
+
+    def _flips(self) -> list[dict]:
+        """Вещества, округлённые «в другую сторону» ради увязки итога (_fit)."""
+        return [r for r in self._form_rows_661() if r["flip"]]
+
+    def _rounding_text(self) -> str:
+        """Что сделано с округлением, когда оно не сводится к обычному:
+        пусто — все массы округлены обычным образом (и Σ округлённых = итогу
+        сводки с тремя знаками)."""
+        from ecodoc.core import docx_base
+        flips = self._flips()
+        if not flips:
+            return ""
+        total = self._form_total_661()
+        return ("массы веществ показаны с тремя знаками (п. 18 Указаний), строки формы — суммы "
+                "округлённых масс; чтобы итог стр. 101 гр. 7 соответствовал расчёту формы "
+                f"({docx_base.num(total, empty='0')} → {docx_base.num(_r3(total), 3, fixed=True)}), "
+                "округлены в другую сторону: "
+                + "; ".join(f"{r['code'] or '—'} «{r['name']}» {docx_base.num(r['t'], empty='0')} → "
+                            f"{docx_base.num(r['p_t'], 3, fixed=True)} (обычное округление — "
+                            f"{docx_base.num(_r3(r['t']), 3, fixed=True)})" for r in flips))
+
+    def _group_mass(self) -> Decimal:
+        """Σ групп суммации, стоящих в сводке базы отдельными строками (в форму
+        они не идут — двойной счёт): на столько итог сводки инвентаризации
+        больше итога формы. У базы после приёма групп нет (sanitize их не
+        принимает) — ноль; ненулевое бывает после ручного ввода."""
+        return sum((r["t"] for r in self._summary() if r["sum_group"]), Decimal("0"))
+
+    def _basis(self) -> str:
+        """Основа данных формы словами (титул, штамп, XML): сводка базы; при
+        группах суммации в сводке — честно «без них» с обеими суммами."""
+        from ecodoc.core import docx_base
+        groups = self._group_mass()
+        if not groups:
+            return _BASIS
+        return (f"{_BASIS}, но без групп суммации ({docx_base.num(groups, empty='0')} т: в сводке "
+                f"они отдельными строками — её итог {docx_base.num(self._total() + groups, empty='0')} т)")
+
+    def _unit(self) -> str:
+        """«т/год» или «т за период (проект)» у стройки с проектными массами."""
+        from ecodoc.core import sanitize_sources as ss
+        try:
+            return ss.project_mass_unit(self.ctx)
+        except Exception:
+            return "т/год"
+
+    def _total_text(self) -> str:
+        """Справка об итоге формы (титул, штамп «не требуется»): Σ сводки с
+        запятой, число веществ, основа; у стройки — пересчёт на год по сроку."""
+        from ecodoc.core import docx_base
+        from ecodoc.core import sanitize_sources as ss
+        total, unit = self._total(), self._unit()
+        text = (f"{docx_base.num(total, empty='0')} {unit}, веществ: {len(self._air())} "
+                f"(стр. 101 гр. 7 = стр. 301 гр. 4) — {self._basis()}")
+        form_total = self._form_total_661()
+        if self._no_661():
+            text = (f"Исходная сводка: {docx_base.num(total, empty='0')} {unit}, "
+                    f"веществ: {len(self._air())} — {self._basis()}. "
+                    f"Для формы NO₂ + 1,53 × NO (строка 106). Итог до ручных поправок "
+                    f"(стр. 101 гр. 7 = стр. 301 гр. 4) — {_plain(form_total).replace('.', ',')} {unit}")
+        if _r3(form_total) != form_total:
+            text += (f"; в графах формы — с тремя знаками после запятой: "
+                     f"{docx_base.num(_r3(form_total), 3, fixed=True)}")
+        if unit != "т/год":
+            per_year = ss.annualized(self.ctx, total)
+            if per_year is not None:
+                text += (("; исходная сводка" if self._no_661() else ";")
+                         + f" в пересчёте на год ≈ {docx_base.num(per_year, 3)} т/год "
+                         f"(срок строительства {ss.construction_months(self.ctx)} мес.)")
+        sec101 = self._section1()[101]["g6"] or Decimal(0)
+        if abs(sec101 - form_total) > _TOL:
+            # текст идёт в документ — без ключей программы (они в validate())
+            text += (f"; в строке 101 с учётом данных, внесённых вручную, — "
+                     f"{docx_base.num(sec101, empty='0')} т")
+        return text
+
+    def _applicability(self) -> dict:
+        from ecodoc.core import applicability
+        try:
+            return applicability.check(self.ctx, self.code)
+        except Exception:
+            return {"applicable": None, "reason": "", "norm": ""}
+
+    def _applicability_text(self) -> str:
+        """Применимость формы словами для титула и XML: решение, основание
+        core/applicability в виде для документа (_doc_text: числа с запятой,
+        без ключей программы), норма и, если порог посчитан по другой сумме,
+        — пометка об этом."""
+        app = self._applicability()
+        word = {True: "требуется", False: "не требуется"}.get(app.get("applicable"), "не определена")
+        reason = _doc_text(app.get("reason"))
+        norm = str(app.get("norm") or "")
+        note = self._threshold_note()
+        return (word + (f" — {reason}" if reason else "") + (f" ({norm})" if norm else "")
+                + (f"; {note}" if note else ""))
+
+    def _tab_total(self) -> Decimal:
+        """Сумма, по которой core/applicability считает порог 5/10 т: её же
+        функция _air_total. С волны ЗБ (зона B16, Х-43) это итог той же сводки
+        выбросов, что в форме (air_inventory.substance_totals), а не вся вкладка
+        ВЫБРОСЫ — поэтому пометка _threshold_note и предупреждение validate() о
+        пороге «по другой сумме» больше не появляются (оставлены сторожем на
+        случай, если суммы когда-нибудь разойдутся). Сводки нет (None) или её
+        расчёт не удался — порог по другой сумме не считался: итог формы (о сбое
+        говорит основание применимости)."""
+        try:
+            from ecodoc.core import applicability
+            v = applicability._air_total(self.ctx)
+            if v is not None:
+                return D(v)
+        except Exception:
+            pass
+        return self._total()
+
+    def _threshold_note(self) -> str:
+        """Порог применимости посчитан не по той сумме, что стоит в форме, —
+        об этом сказано в самом документе (титул, штамп, XML), а не только в
+        validate(). До волны ЗБ (Х-43) core/applicability считал порог по всей
+        вкладке ВЫБРОСЫ и рядом стояли «3,665 т/год» основания и «3,632 т/год»
+        итога; теперь порог считается по той же сводке, что форма, и пометки
+        нет — она осталась сторожем. Вывод о применимости не меняется. Текст —
+        для документа: без названий вкладок и ключей программы.
+
+        Ручная графа 7 строки (extra.tp2_air.cleaning) меняет стр. 101, а порог
+        считается по сводке (ревью Х-43, зона B16): сторож сравнивает порог и с
+        НАПЕЧАТАННОЙ стр. 101 — «порог … по сводке выбросов — X; в строке 101 с
+        учётом данных, внесённых вручную, — Y». Числа по разные стороны 5/10 т —
+        core/applicability сам даёт «не определено» и называет оба (штампа «не
+        требуется» нет); пометка тогда не повторяет основание."""
+        from ecodoc.core import docx_base
+        if self._new_order():
+            return ""
+        tab, total, unit = self._tab_total(), self._total(), self._unit()
+        notes = []
+        if any(p.medium == Medium.AIR for p in self.ctx.pollutants) and abs(tab - total) > _TOL:
+            notes.append(f"порог 5/10 т посчитан по другой сумме — "
+                         f"{docx_base.num(tab, empty='0')} {unit}; в форме — сводка выбросов по "
+                         f"источникам отчётной стадии: {docx_base.num(total, empty='0')} {unit}")
+        line = self._section1()[101]["g6"] or Decimal(0)
+        if (abs(line - self._form_total_661()) > _TOL and abs(line - tab) > _TOL
+                and "внесённых вручную" not in str(self._applicability().get("reason") or "")):
+            notes.append(f"порог 5/10 т посчитан по сводке выбросов — "
+                         f"{docx_base.num(tab, empty='0')} {unit}; в строке 101 с учётом данных, "
+                         f"внесённых вручную, — {docx_base.num(line, empty='0')} {unit}")
+        return "; ".join(notes)
+
+    # ---- реквизиты организации: общий страж core/org_guard (К1) -----------
+    def _org_problems(self) -> list[dict]:
+        """Записи стража реквизитов (org_guard.requisites_problems) ТОЛЬКО по
+        полям, которые форма печатает (_ORG_FIELDS: титул и XML <Респондент>;
+        КПП, e-mail, телефона, руководителя в бланке № 661 нет — чужой КПП
+        снимка базы объекта А форму не портит и черновиком её не делает). Одна
+        выборка на экземпляр. Сбой стража не превращается в «проблем нет»
+        (как ndv_project.org_problems): одна блокирующая запись check='error'
+        — форма только черновиком, реквизиты печатаются как в карточке. Ту же
+        запись страж отдаёт сам при повреждённом кэше площадки
+        (org_guard.cache_failure_record, ЗБ-55 зоны B6): она остаётся, когда
+        несверенными оказались печатаемые поля (её «fields») либо не читается
+        сам реестр документов («fields» пуст)."""
+        if getattr(self, "_org_cache", None) is None:
+            try:
+                from ecodoc.core import org_guard
+                printed = set(_ORG_FIELDS)
+                if self._new_order():
+                    printed.update(("short_name", "phone", "email", "director_name", "director_position"))
+                self._org_cache = [p for p in org_guard.requisites_problems(self.ctx)
+                                   if p.get("field") in printed
+                                   or (p.get("check") == "error"
+                                       and (not p.get("fields")
+                                            or set(p["fields"]) & printed))]
+            except Exception as e:
+                what = " ".join(str(e).split())[:200]
+                self._org_cache = [{
+                    "field": _GUARD_FIELD, "label": "страж реквизитов", "value": "",
+                    "severity": "сомнение", "src": "", "blocking": True, "check": "error",
+                    "reason": f"проверка не выполнена ({type(e).__name__}: {what})"}]
+        return self._org_cache
+
+    def _blocked(self) -> set[str]:
+        """Поля карточки, которые в форму не идут (прочерк на титуле, пусто в
+        XML): значение из документа другого лица или расходящееся с выпиской
+        НВОС / карточкой реквизитов (blocking). Наименование печатается
+        всегда — без него титул нечитаем, а форма и так ЧЕРНОВИК_; запись о
+        сбое стража — не поле."""
+        return ({str(p.get("field") or "") for p in self._org_problems() if p.get("blocking")}
+                - {"name", _GUARD_FIELD})
+
+    def _new_order(self) -> bool:
+        return int(self.ctx.period.year or 0) >= 2026
+
+    def _form589(self):
+        from .edition589 import Form589
+        if getattr(self, "_form_cache_589", None) is None:
+            self._form_cache_589 = Form589(self)
+        return self._form_cache_589
+
+    def draft_reasons(self) -> list[str]:
+        reasons = self._org_draft_reasons()
+        if self._new_order():
+            from .edition589 import DRAFT
+            reasons.insert(0, DRAFT)
+        return reasons
+
+    def _org_draft_reasons(self) -> list[str]:
+        """Почему форма выходит только как ЧЕРНОВИК_ (пусто — чистовик
+        допустим): печатаемый реквизит организации «чужой» или расходится с
+        выпиской НВОС / карточкой реквизитов (формулировка
+        org_guard.is_ready_for_clean) либо страж не отработал. Пустые поля
+        чистовик не блокируют — пусто в форме и предупреждение validate()."""
+        return [" ".join(x for x in (str(p.get("label") or ""), str(p.get("value") or "")) if x)
+                + f": {p.get('reason')}" for p in self._org_problems() if p.get("blocking")]
+
+    def _own(self, field: str, value, blank: str = ""):
+        """Реквизит организации для формы: заблокированный стражем — blank."""
+        return blank if field in self._blocked() else value
+
+    def _out_path(self, out_path: Path) -> Path:
+        """Путь файла (xlsx и xml): при блокирующих проблемах печатаемых
+        реквизитов — только с префиксом ЧЕРНОВИК_ (как у отчёта ПЭК,
+        reports/pek); форма объекту не нужна (core/applicability: applicable
+        is False) — с префиксом НЕ_ТРЕБУЕТСЯ_ перед ним (порядок
+        «НЕ_ТРЕБУЕТСЯ_ЧЕРНОВИК_<имя>» — как у документов «Разработки» и как
+        ждёт server.drop_stale_not_required): без префикса справочная форма
+        выглядела бы готовой к подаче. Уже стоящие в имени префиксы не
+        задваиваются; вызывающий (GUI, пакет к подаче, CLI, тесты) получает
+        фактический путь. Применимость «не определена» (5–10 т, сбой
+        проверки) префикса не даёт."""
+        out_path = self._ensure_dir(out_path)
+        name = out_path.name
+        marked = name.startswith(NOT_REQUIRED_PREFIX)
+        core = name[len(NOT_REQUIRED_PREFIX):] if marked else name
+        if self.draft_reasons() and not core.startswith(DRAFT_PREFIX):
+            core = DRAFT_PREFIX + core
+        if marked or self._applicability().get("applicable") is False:
+            core = NOT_REQUIRED_PREFIX + core
+        return out_path.with_name(core)
+
+    def _org_issues(self) -> list[Issue]:
+        """Замечания стража к печатаемым реквизитам: блокирующие — причина
+        ЧЕРНОВИК_; остальные («сомнение», пустой ОГРН) — предупреждения. Пустые
+        ИНН / ОКПО / адрес уже названы в validate() своими словами."""
+        out: list[Issue] = []
+        reasons = self._org_draft_reasons()
+        if reasons:
+            out.append(Issue(
+                "warning", "черновик",
+                f"реквизиты организации не подтверждены — форма выпускается только как "
+                f"{DRAFT_PREFIX} (на титуле и в XML эти поля прочерком): " + "; ".join(reasons)))
+        for p in self._org_problems():
+            if p.get("blocking"):
+                continue
+            if p.get("severity") == "пусто" and p.get("field") in ("inn", "okpo", "address"):
+                continue
+            head = " ".join(x for x in (str(p.get("label") or ""),
+                                        "" if p.get("severity") == "пусто" else str(p.get("value") or ""))
+                            if x)
+            out.append(Issue("warning", "реквизиты",
+                             f"реквизиты организации: {head} — {p.get('severity')}: {p.get('reason')}"))
+        return out
 
     # ---- ОНВ: коды для шапки каждого раздела -------------------------------
+    def _onv_object(self):
+        """Объект шапок разделов (ЗП-6, H-R2): первый объект на учёте НВОС
+        (nvos.registered_objects); ни одного на учёте — первый объект базы,
+        как раньше; объектов нет — None."""
+        from ecodoc.core import applicability
+        objs = applicability.report_objects(self.ctx)
+        return objs[0] if objs else None
+
     def _onv(self) -> dict:
         """Код ОНВ / ОКТМО ОНВ / ОКВЭД2 ОНВ для шапок разделов.
 
@@ -249,17 +775,31 @@ class TP2Air(Report):
         организации это другой реквизит (место платы), поэтому подстановки
         нет — пусто + предупреждение. ОКВЭД2 по п. 17 — «код основного вида
         экономической деятельности», т.е. реквизит респондента: без своего у
-        объекта берём ОКВЭД организации."""
-        objs = self.ctx.objects or []
-        obj = objs[0] if objs else None
+        объекта берём ОКВЭД организации. Объект — первый на учёте НВОС
+        (_onv_object; ЗП-6, H-R2), а не ctx.objects[0]: стройка без кода
+        первой давала пустой «Код ОНВ» и её ОКТМО при учтённом объекте рядом."""
+        obj = self._onv_object()
         o = self.ctx.organization
+        own = (getattr(obj, "oktmo", "") or "") if obj else ""
+        # ОКТМО площадки (extra.site_oktmo) — это ОКТМО того же объекта,
+        # заданный пользователем на вкладке площадки; ОКТМО организации — нет
+        e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
+        site = str(e.get("site_oktmo") or "") if obj else ""
         return {
             "code": (getattr(obj, "code", "") or "") if obj else "",
-            "oktmo": (getattr(obj, "oktmo", "") or "") if obj else "",
-            "okved": ((getattr(obj, "okved", "") or "") if obj else "") or (o.okved or ""),
+            "oktmo": own or site,
+            "site_oktmo": bool(not own and site),
+            # ОКВЭД организации, не подтверждённый стражем реквизитов, объекту
+            # не подставляется (_own)
+            "okved": ((getattr(obj, "okved", "") or "") if obj else "")
+                     or self._own("okved", o.okved or ""),
         }
 
     def validate(self) -> list[Issue]:
+        if self._new_order():
+            from .edition589 import DRAFT
+            return ([Issue("warning", "черновик", DRAFT)] + self._org_issues()
+                    + self._form589().issues)
         issues: list[Issue] = []
         o = self.ctx.organization
         if not o.inn:
@@ -269,6 +809,9 @@ class TP2Air(Report):
         if not o.address:
             issues.append(Issue("warning", "адрес", "в титуле бланка есть строка "
                                 "«Почтовый адрес» — адрес организации не указан"))
+        # К1: печатаемые реквизиты против выписки НВОС / карточки реквизитов /
+        # документов других лиц (core/org_guard); блокирующее — ЧЕРНОВИК_
+        issues += self._org_issues()
         if not self.ctx.period.year:
             issues.append(Issue("error", "период", "не указан отчётный год"))
         if not self._air():
@@ -276,44 +819,148 @@ class TP2Air(Report):
         # ОНВ — по п. 14 Указаний обязателен в каждом разделе
         onv = self._onv()
         objs = self.ctx.objects or []
-        if not onv["code"]:
+        first = self._onv_object()                  # H-R2: первый на учёте
+        if objs and not onv["code"]:
+            issues.append(Issue(
+                "warning", "ОНВ",
+                f"объект «{(first.name if first else '') or '—'}» не поставлен на учёт (нет кода "
+                "ОНВ): форму подаёт лицо, поставившее объект на учёт; поле «Код "
+                "ОНВ» в шапке каждого раздела останется пустым"))
+        elif not onv["code"]:
             issues.append(Issue(
                 "warning", "ОНВ",
                 "не указан код ОНВ — в шапке каждого раздела бланка поле «Код ОНВ» "
                 "останется пустым (форма подаётся по каждому объекту)"))
-        if objs and not onv["oktmo"]:
+        if objs and (not onv["oktmo"] or onv.get("site_oktmo")):
             issues.append(Issue(
                 "warning", "ОНВ",
                 "у объекта ОНВ не указан ОКТМО — поле «Код ОКТМО ОНВ» Раздела 1 "
-                "останется пустым (подставлять ОКТМО организации нельзя: это код "
-                "места внесения платы)"))
-        if len(objs) > 1:
+                + ("подставлено с площадки; ОКТМО объекта — графа «ОКТМО» таблицы «Объекты "
+                   "НВОС» (вкладка ОБЪЕКТ)" if onv.get("site_oktmo")
+                   else "останется пустым (подставлять ОКТМО организации нельзя: "
+                        "это код места внесения платы)")))
+        # проектные массы (раздел ООС) вместо учёта — приёмочная проверка,
+        # объект Б, топ-10 № 2: 2-ТП строится по фактическим выбросам
+        from ecodoc.core import sanitize_sources as ss
+        if ss.project_air_only(self.ctx):
+            src = next((p.source for p in self.ctx.pollutants
+                        if p.medium == Medium.AIR and p.source), "")
+            unit = ss.project_mass_unit(self.ctx)
+            period = ""
+            if unit != "т/год":
+                # у стройки проектная масса — за период строительства, не за
+                # год (ревью Opus, В5): к году приводится только по известному
+                # сроку (РНС / extra.construction_months); масса — Σ сводки,
+                # та же, что в форме (ЗА-52)
+                total = self._total()
+                months = ss.construction_months(self.ctx)
+                per_year = ss.annualized(self.ctx, total)
+                if per_year is not None:
+                    period = (f"; всего {total.normalize():f} {unit}, срок строительства "
+                              f"{months} мес. — в пересчёте на год ≈ "
+                              f"{per_year.normalize():f} т/год (оценка)")
+                else:
+                    period = (f"; всего {total.normalize():f} {unit} — срок строительства "
+                              "неизвестен (нет дат разрешения на строительство; "
+                              f"{CONSTRUCTION_PLACE}), к году не приведено"
+                              + ("" if self._new_order() else ", с порогом 5/10 т/год не сравнивается"))
+            issues.append(Issue(
+                "warning", "выбросы",
+                "массы выбросов — ПРОЕКТНЫЕ (" + (src or "раздел ООС")
+                + f", {unit}), фактического учёта за отчётный год нет: форма 2-ТП "
+                "(воздух) заполняется по фактическим выбросам — подтвердите "
+                "учётом (журнал/отчёт ПЭК, инвентаризация) или, если проектные массы "
+                "приняты как фактические, отметьте это: " + AIR_FACT_PLACE + period))
+        # открытые вопросы о стадии площадки — те же слова, что у документов
+        # воздуха (Х-92 п. 1: явная эксплуатация при стадии, выведенной
+        # программой; зона B14 ЗП-1)
+        for g in ss.stage_gaps(self.ctx):
+            issues.append(Issue("warning", "стадия площадки", g))
+        # ЗП-7: объекты считаются по той же выборке, что и шапка разделов
+        # (applicability.report_objects: на учёте НВОС; на учёте никого — все
+        # объекты базы); объект без кода рядом с объектом на учёте — отдельным
+        # предупреждением, как у 2-ТП (отходы) и ПЭК
+        from ecodoc.core import applicability, nvos
+        objs_form = applicability.report_objects(self.ctx)
+        reg = nvos.registered_objects(self.ctx)
+        if len(objs_form) > 1:
             issues.append(Issue(
                 "warning", "ОНВ",
-                f"в базе {len(objs)} объектов ОНВ, а форма подаётся отдельно по "
-                f"каждому (п. 17 Указаний); все выбросы отнесены к первому — "
-                f"{objs[0].code or objs[0].name}; для остальных сформируйте "
+                f"в базе {len(objs_form)} объектов ОНВ, а форма подаётся отдельно по "
+                f"каждому (п. 17 Указаний); все выбросы отнесены к первому"
+                f"{' на учёте' if reg else ''} — "
+                f"{(first.code or first.name) if first else '—'}; для остальных сформируйте "
                 "отдельные базы"))
+        skipped = [ob for ob in objs if not any(ob is r for r in reg)] if reg else []
+        if skipped:
+            issues.append(Issue(
+                "warning", "объект",
+                "без кода НВОС: " + ", ".join(f"«{applicability._object_label(ob)}»"
+                                              for ob in skipped)
+                + f" — в шапки разделов 2-ТП (воздух) идёт объект на учёте "
+                  f"{(first.code or first.name) if first else '—'}; все выбросы базы отнесены "
+                  "к нему; по объекту без кода форма — после постановки на учёт (его "
+                  "источники ведите отдельной базой)"))
         groups = self._sum_groups()
         if groups:
-            names = ", ".join(f"{p.code} {p.name}"[:40] for p in groups[:3])
+            names = ", ".join(f"{g['code']} {g['name']}"[:40] for g in groups[:3])
+            in_summary = self._group_mass()
             issues.append(Issue(
                 "warning", "выбросы",
                 f"из отчёта исключены группы суммации ({len(groups)}): {names}"
                 f"{' …' if len(groups) > 3 else ''} — их массы уже учтены в "
-                f"веществах, входящих в группу"))
+                f"веществах, входящих в группу"
+                + (f"; в сводке выбросов базы (табл. 1 и 4.4.1 инвентаризации и документы по "
+                   f"ней) группа стоит отдельной строкой — итог там {_txt(self._total() + in_summary)} "
+                   f"т против {_txt(self._total())} т в форме (двойной счёт {_txt(in_summary)} т): "
+                   "удалите группу из вкладки ВЫБРОСЫ и из веществ источников"
+                   if in_summary else "")))
+        # чем форма отличается от вкладки ВЫБРОСЫ (ЗА-52): те же слова, что у
+        # инвентаризации и отчёта ПЭК
+        issues += self._summary_issues()
+        issues += self._cleaning_issues()
         sec = self._section1()
-        # Гр.3 бланка («в т.ч. от организованных») в модели данных источника
-        # не имеет — без ввода печатается прочерк; молчать об этом нельзя,
-        # иначе пользователь узнает о пустой графе от инспектора.
-        if self._air() and all(sec[n]["g7"] is None for n in _SECT1_DETAIL):
+        # Гр.3 бланка («в т.ч. от организованных»): у вещества без разбивки по
+        # источникам отчётной стадии делить не на что — прочерк; молчать об
+        # этом нельзя, иначе пользователь узнает о пустой графе от инспектора.
+        cleaning = self._extra().get("cleaning") or {}
+        gaps = self._org_gaps()
+        unknown = gaps["no_split"]
+        if unknown:
             issues.append(Issue(
                 "warning", "раздел 1",
                 "не заполнена графа 3 «в том числе от организованных источников "
-                "загрязнения» — в форме будет прочерк; укажите тоннаж в "
-                "extra['tp2_air']['cleaning'][<строка>]['g7']"))
+                f"загрязнения» в строках {', '.join(map(str, sorted(unknown)))} — у веществ "
+                + ", ".join(c for n in sorted(unknown) for c in unknown[n])
+                + " нет разбивки по источникам отчётной стадии (масса вкладки ВЫБРОСЫ), "
+                "в форме будет прочерк; укажите тоннаж графы 3: " + CLEANING_PLACE))
+        # ИЗАВ, тип которого не определён, организованным по умолчанию не
+        # считается: его выброс в графу 3 не идёт, источник назван
+        untyped = gaps["untyped"]
+        if untyped:
+            issues.append(Issue(
+                "warning", "раздел 1",
+                "тип источника выбросов не определён — в базе не сказано, организованный он "
+                "или неорганизованный, а номер не из диапазонов 0001–5999 (организованные) / "
+                "6001–9999 (неорганизованные): "
+                + _short("; ", [f"{src} — " + _short(", ", [f"{code} {_txt(t)} т" for code, t in subs], 8)
+                                for src, subs in gaps["izav"].items()], 6, "ИЗАВ")
+                + " — в графу 3 «в том числе от организованных источников загрязнения» этот "
+                f"выброс не отнесён, в строках {', '.join(map(str, sorted(untyped)))} раздела 1 "
+                "графа 3 прочерком; укажите тип источника («организованный» или "
+                f"«неорганизованный»: {SOURCE_KIND_PLACE}) или тоннаж графы 3 ("
+                + CLEANING_PLACE + ")"))
+        # итог графы 3 при этом — Σ только заполненных строк: не молча
+        if gaps["partial"]:
+            issues.append(Issue(
+                "warning", "раздел 1",
+                f"графа 3 в итоговых строках {', '.join(map(str, gaps['partial']))} раздела 1 — "
+                f"НЕПОЛНАЯ сумма: в строках {', '.join(map(str, gaps['rows']))} графа 3 не "
+                "определена (прочерк), итог сложен только из заполненных строк (стр. 101 гр. 3 — "
+                f"{_txt(sec[101]['g7'])} т); заполните графу 3 этих строк — тоннаж или «-», если "
+                f"организованных источников нет ({CLEANING_PLACE}), — итог пересчитается"))
         bad_org = [n for n in _SECT1_DETAIL
-                   if sec[n]["g7"] is not None and sec[n]["g7"] > sec[n]["g2"]]
+                   if sec[n]["g7"] is not None and sec[n]["g7"] - (sec[n]["g2"] or 0) > _TOL]
         if bad_org:
             issues.append(Issue(
                 "error", "раздел 1",
@@ -321,39 +968,119 @@ class TP2Air(Report):
                 " — выброс от организованных источников не может превышать весь"
                 " выброс без очистки"))
         # Контрольное соотношение 1 Указаний: гр.7 = гр.2 + (гр.4 − гр.5)
-        # (внутренние ключи: g6 = g3 − g4 + g2).
+        # (внутренние ключи: g6 = g3 − g4 + g2); прочерк = 0, допуск — полединицы
+        # третьего знака (значность формы)
         bad_ctl = [n for n in _SECT1_DETAIL
-                   if sec[n]["g6"] != sec[n]["g3"] - sec[n]["g4"] + sec[n]["g2"]]
+                   if any(sec[n][k] is not None for k in _KEYS)
+                   and abs(_z(sec[n]["g6"]) - (_z(sec[n]["g3"]) - _z(sec[n]["g4"])
+                                               + _z(sec[n]["g2"]))) > _TOL]
         if bad_ctl:
+            # расчёт программы соотношение выполняет точно (_fit: гр.4 = после
+            # ГОУ + уловлено); нарушить его могут только ручные данные строки
+            manual = [n for n in bad_ctl if isinstance(_manual_row(cleaning, n), dict)]
             issues.append(Issue(
                 "warning", "раздел 1",
                 "нарушено контрольное соотношение Указаний гр.7 = гр.4 − гр.5 "
-                f"+ гр.2 в строках {', '.join(map(str, bad_ctl))} — проверьте "
-                "данные очистки в extra['tp2_air']['cleaning']"))
+                f"+ гр.2 в строках {', '.join(map(str, bad_ctl))} — "
+                + (f"проверьте ручные данные строк {', '.join(map(str, manual))} ("
+                   f"{CLEANING_PLACE}): графы должны сходиться в самой строке"
+                   if manual else
+                   "ручных данных этих строк нет: проверьте газоочистные установки ("
+                   f"{GOU_PLACE}) и массы источников по {INVENTORY_WORDS}")))
+        # округление с увязкой итога (_fit): вещества, округлённые в другую
+        # сторону, названы — цифра в форме отличается от обычного округления
+        if self._rounding_text():
+            issues.append(Issue("warning", "раздел 1", "округление: " + self._rounding_text()))
+        # Контроль 10 Указаний: стр. 101 гр. 7 = стр. 104 + 105 + 106 гр. 7 + Σ
+        # раздела 2 — по напечатанным числам. Расчёт программы его выполняет
+        # (строки обоих разделов — суммы одних и тех же округлённых масс);
+        # нарушают ручные данные гр. 7 или вещество Перечня в строках 104–106
+        s2_total = sum((m for _n, _c, _nm, m in self._section2()), Decimal("0.000"))
+        lhs = _z(sec[101]["g6"])
+        rhs = sum((_z(sec[n]["g6"]) for n in _SECT2_EXCLUDED_ROWS), Decimal("0.000")) + s2_total
+        if self._air() and lhs != rhs:
+            twice = sorted({r["code"] for r in self._sect2_candidates()
+                            if r["row"] in _SECT2_EXCLUDED_ROWS})
+            manual7 = sorted(n for n in _SECT1_DETAIL
+                             if isinstance(_manual_row(cleaning, n), dict)
+                             and "g6" in _manual_row(cleaning, n))
+            why = []
+            if manual7:
+                why.append("гр. 7 строк " + ", ".join(map(str, manual7)) + " задана вручную "
+                           f"({CLEANING_PLACE}), а раздел 2 построен по сводке")
+            if twice:
+                why.append("вещества Перечня " + ", ".join(twice) + " стоят и в строках "
+                           "104–106 раздела 1, и в разделе 2")
+            issues.append(Issue(
+                "warning", "раздел 2",
+                f"не сходится контроль Указаний: стр. 101 гр. 7 ({_txt(lhs)} т) ≠ стр. 104 + 105 "
+                f"+ 106 гр. 7 + Σ раздела 2 ({_txt(rhs)} т)"
+                + (" — " + "; ".join(why) if why else "") + "; приведите разделы 1 и 2 в "
+                "соответствие перед подачей"))
+        # Контроль 13 Указаний: выброс веществ Перечня с кодами ЛОС (раздел 2)
+        # ≤ стр. 108 гр. 7 — программа относит эти коды к строке 108 (_row_of);
+        # нарушить может ручная строка 108
+        los = sum((m for _n, c, _nm, m in self._section2() if c in _LOS_CODES), Decimal("0.000"))
+        if los > _z(sec[108]["g6"]):
+            issues.append(Issue(
+                "warning", "раздел 2",
+                f"не сходится контроль Указаний: выброс ЛОС по веществам Перечня в разделе 2 "
+                f"({_txt(los)} т) больше строки 108 гр. 7 раздела 1 ({_txt(_z(sec[108]['g6']))} т)"
+                f" — проверьте ручные данные строки 108 ({CLEANING_PLACE})"))
+        no = self._no_661()
+        if no > 0:
+            n106 = sum((r["t"] for r in self._air() if r["row"] == 106), Decimal(0))
+            extra_t = no * (NOX_NO_FACTOR - 1)
+            note = (f"строка 106, п. 18 Указаний: MNOx = MNO2 + 1,53·MNO = "
+                    f"{_txt(n106 + extra_t)} т. Исходная масса {_txt(n106)} т. "
+                    f"Разница до округления {_txt(extra_t)} т учтена в расчёте формы. "
+                    "Исходные массы ПЭК и инвентаризации сохранены.")
+            if _manual_row(cleaning, 106):
+                note += " Ручные значения строки 106 приняты в эквиваленте NO₂ без повторного пересчёта."
+            issues.append(Issue("warning", "раздел 1", note))
+        # Раздел 3: стр. 301 гр. 4 — всё выброшенное = стр. 101 гр. 7
+        src = self._extra().get("sources") or {}
+        # _section3 отдаёт тройки (№ строки, графа Б, значения) — по № строки
+        sect3 = {row: vals for row, _label, vals in self._section3()}
+        fact = (sect3.get(301) or {}).get("fact")
+        f301 = _dec_or_none(fact) if fact not in (None, "-") else None
+        if f301 is not None and abs(f301 - (sec[101]["g6"] or Decimal(0))) > _TOL:
+            issues.append(Issue(
+                "warning", "раздел 3",
+                f"строка 301 гр. 4 «фактически выброшено» ({_txt(f301)} т, задано вручную: "
+                f"{SOURCES_PLACE}) не равна строке 101 гр. 7 "
+                f"раздела 1 ({_txt(sec[101]['g6'] or 0)} т — сводка выбросов базы)"))
         # Раздел 2: вещества вне Перечня ушли в 8888 — пользователь должен
         # знать, что именно свёрнуто (в форме их названий уже не будет)
-        other = [p for p in self._sect2_other()]
+        other = self._sect2_other()
         if other:
-            names = ", ".join(f"{_code(p.code)} {p.name}"[:40] for p in other[:3])
+            names = ", ".join(f"{r['code']} {r['name']}"[:40] for r in other[:3])
             issues.append(Issue(
                 "warning", "раздел 2",
                 f"вещества вне Перечня приложения к № 661 ({len(other)}) свёрнуты "
                 f"в строку 8888 «{_OTHER_NAME}»: {names}"
                 f"{' …' if len(other) > 3 else ''}"))
         # Раздел 3: строки 302/303 без ввода пустые — программа не выдумывает
-        src = self._extra().get("sources") or {}
         if src and not (src.get("pdv") or src.get("vsv")):
             issues.append(Issue(
                 "warning", "раздел 3",
                 "строки 302/303 (источники с нормативами ПДВ/ВСВ) не заполнены — "
-                "укажите extra['tp2_air']['sources']['pdv'|'vsv'] = "
-                "{total, organized, allowed, fact}"))
+                "укажите число источников, организованных, разрешённый и фактический выброс: "
+                + SOURCES_PERMIT_PLACE))
         if not src:
+            hint = ""
+            count = _izav_count(self.ctx)
+            if count:
+                hint = (f" (в инвентаризации отчётной стадии {count[0]} ИЗАВ, из них "
+                        f"организованных {count[1]}"
+                        + (f", тип не определён у {len(count[2])}: {_short(', ', count[2], 6, 'ИЗАВ')}"
+                           if count[2] else "")
+                        + " — внесите, сколько источников "
+                        "фактически использовалось в отчётном году, п. 20 Указаний)")
             issues.append(Issue(
                 "warning", "раздел 3",
-                "нет данных об источниках (extra['tp2_air']['sources']) — в "
-                "Разделе 3 будут прочерки по количеству источников и "
-                "разрешённому выбросу"))
+                "нет данных об источниках — в Разделе 3 будут прочерки по количеству "
+                "источников и разрешённому выбросу" + hint + "; " + SOURCES_PLACE))
         if len(self._extra().get("measures") or []) > 5:
             issues.append(Issue(
                 "warning", "раздел 4",
@@ -361,95 +1088,477 @@ class TP2Air(Report):
                 "только первые пять мероприятий"))
         return issues
 
+    def _org_gaps(self) -> dict:
+        """Где графа 3 раздела 1 («в том числе от организованных источников»)
+        НЕ ОПРЕДЕЛЕНА — прочерк означает «неизвестно», а не «явления нет»:
+          no_split — {строка: [вещества]}: масса взята из вкладки ВЫБРОСЫ,
+            разбивки по источникам отчётной стадии нет;
+          untyped — {строка: [вещества]}: вещество идёт (минуя ГОУ) от ИЗАВ,
+            тип которого не определён (_src_org);
+          izav — {ИЗАВ без типа: [(вещество, т)]};
+          rows — такие строки по порядку;
+          partial — итоговые строки (101, 103), где при этом напечатано ЧИСЛО:
+            оно сложено только из заполненных строк, сумма неполная.
+        Строка с графой 3, заданной вручную (extra.tp2_air.cleaning[строка].g7,
+        в т. ч. «-»), пробелом не считается."""
+        cleaning = self._extra().get("cleaning") or {}
+
+        def by_hand(n: int) -> bool:
+            ov = _manual_row(cleaning, n)
+            return isinstance(ov, dict) and "g7" in ov
+
+        no_split: dict[int, list[str]] = {}
+        untyped: dict[int, list[str]] = {}
+        izav: dict[str, list[tuple[str, Decimal]]] = {}
+        for r in self._air():
+            if not r["raw"] or by_hand(r["row"]):
+                continue
+            label = r["code"] or r["name"][:30]
+            if r["org"] is None:
+                no_split.setdefault(r["row"], []).append(label)
+            elif r["untyped"]:
+                untyped.setdefault(r["row"], []).append(label)
+                for src, t in r["untyped"].items():
+                    izav.setdefault(src, []).append((label, t))
+        rows = sorted(set(no_split) | set(untyped))
+        partial: list[int] = []
+        if rows:
+            sec = self._section1()
+            partial = [n for n in (101, 103)
+                       if sec[n]["g7"] is not None
+                       and (n == 101 or any(x in _SECT1_GAS for x in rows))]
+        return {"no_split": no_split, "untyped": untyped, "izav": izav, "rows": rows,
+                "partial": partial}
+
+    def _org_gap_text(self) -> str:
+        """Пометка для САМОГО документа (титул), когда в итоговых строках
+        графы 3 напечатана неполная сумма; пусто — итог полный или прочерк."""
+        gaps = self._org_gaps()
+        if not gaps["partial"]:
+            return ""
+        return (f"в строках {', '.join(map(str, gaps['rows']))} раздела 1 графа 3 не определена "
+                "(прочерк): нет данных о том, какая часть выброса идёт от организованных "
+                f"источников; в итоговых строках {', '.join(map(str, gaps['partial']))} графа 3 — "
+                "сумма только заполненных строк (неполная)")
+
+    def _summary_issues(self) -> list[Issue]:
+        """Чем вещества формы отличаются от вкладки ВЫБРОСЫ (ctx.pollutants):
+        не вошло в сводку (без источника отчётной стадии; 0401-дубль), взято с
+        массой вкладки, Σ источников ≠ вкладке, стройка без ИЗАВ, 0401 в форме,
+        порог применимости по другой сумме — формулировками инвентаризации и
+        отчёта ПЭК (air_inventory.summary_notes / mass_mismatch)."""
+        from ecodoc.core import sanitize_sources as ss
+        from ecodoc.development import air_inventory as ai
+        out: list[Issue] = []
+        notes = ai.summary_notes(self.ctx)
+        foreign = notes.get("foreign") or []
+        if foreign:
+            codes = {_code(p.get("code")) for p in foreign}
+            out.append(Issue(
+                "warning", "вещества",
+                "вещества вкладки ВЫБРОСЫ без источника отчётной стадии (нет у "
+                "источников отчётной стадии по инвентаризации выбросов) в "
+                "форму (разделы 1–3) не включены, как и в сводку инвентаризации "
+                "(табл. 1, 4.4.1) и XML <Выбросы> отчёта ПЭК: "
+                + ", ".join(f"{_code(p.get('code')) or p.get('name')} «{p.get('name')}» "
+                            f"({_txt(p.get('total'))} т)" for p in foreign)
+                + " — это вещества другой стадии или сводной таблицы; привяжите их к "
+                  "источнику или удалите из вкладки ВЫБРОСЫ"
+                + ("; 0401 «углеводороды» — сумма распечатки АТП, в форму идут её "
+                   "составляющие 2704/2732" if "0401" in codes else "")))
+        for d in notes.get("dropped") or []:
+            out.append(Issue(
+                "warning", "вещества",
+                f"{_code(d.get('code'))} «{d.get('name')}» ({_txt(d.get('t_year'))} т) — "
+                f"дубль {d.get('twin')} той же массы (сумма «углеводороды» распечатки "
+                "АТП, распределённая по бензину/керосину): в форму не включён, как и в "
+                "сводку инвентаризации"))
+        with_subs = any(s["pollutants"] for s in ai.sources(self.ctx))
+        if with_subs:
+            for r in self._air():
+                if not r["from_sources"]:
+                    out.append(Issue(
+                        "warning", "вещества",
+                        f"вещество {r['code']} «{r['name']}» есть во вкладке ВЫБРОСЫ, "
+                        "но нет у источников отчётной стадии по инвентаризации выбросов "
+                        f"— в форму идёт с массой вкладки ({_txt(r['t'])} т), "
+                        "как в сводке инвентаризации у площадки без стадии; проверьте "
+                        "приём инвентаризации"))
+        mism = ai.mass_mismatch(self.ctx)
+        if mism:
+            out.append(Issue(
+                "warning", "выбросы",
+                ai.MISMATCH_NOTE + ": " + "; ".join(
+                    f"{m['code']} — по источникам {ai.fmt(m['t_src'])} т/год, во "
+                    f"вкладке ВЫБРОСЫ {ai.fmt(m['t_base'])} т/год" for m in mism)
+                + " — в форму идёт Σ по источникам (как в сводке инвентаризации и "
+                  "XML отчёта ПЭК); приведите вкладку ВЫБРОСЫ к сумме по источникам "
+                  "отчётной стадии (ОЧИСТКА базы) или исправьте источники"))
+        # то, что меняет итог против вкладки, но выше не названо: вещество
+        # записано во вкладке несколько раз, расхождение с Σ источников до 5 %,
+        # строка без кода и наименования
+        out += self._tab_diff_issues({_code(m.get("code")) for m in mism})
+        air = self._air()
+        if air and not with_subs and ss.site_stage(self.ctx) == ss.STAGE_BUILD:
+            others = sorted(ss.other_stage_codes(self.ctx))
+            out.append(Issue(
+                "warning", "выбросы",
+                "нет ИЗАВ отчётной стадии («строительство») с веществами — форма, как "
+                f"и сводка инвентаризации, построена по всей вкладке ВЫБРОСЫ ({len(air)} "
+                f"веществ, {_txt(self._total())} т); отчёт ПЭК (XML <Выбросы>, табл. 2.1) "
+                "и план-график программы ПЭК в этом случае выбросы не включают — "
+                "проверьте, нет ли во вкладке веществ эксплуатации"
+                + (f" (только у источников другой стадии: {', '.join(others)})" if others else "")
+                + ", и загрузите инвентаризацию выбросов стройплощадки (вкладка "
+                  "ЗАГРУЗКА)"))
+        hc = [r for r in air if r["code"] == "0401"]
+        if hc:
+            out.append(Issue(
+                "warning", "вещества",
+                f"0401 «{hc[0]['name']}» ({_txt(hc[0]['t'])} т) в форме — в сводке "
+                "инвентаризации он не признан дублем 2732/2704 (массы не совпадают); "
+                "если это сумма «углеводороды» распечатки АТП, распределите её по "
+                "2704/2732 (план 1.13: в документы 0401 не попадает) — программа ПЭК "
+                "0401 не печатает"))
+        # порог применимости (core/applicability, 5/10 т) считается по той же
+        # сводке, что форма (волна ЗБ, Х-43; раньше — по всей вкладке ВЫБРОСЫ):
+        # расхождение — только если суммы когда-нибудь разойдутся (сторож)
+        tab = self._tab_total()
+        total = self._total()
+        if not self._new_order() and any(p.medium == Medium.AIR for p in self.ctx.pollutants) and abs(tab - total) > _TOL:
+            out.append(Issue(
+                "warning", "выбросы",
+                f"порог применимости 2-ТП (5/10 т) посчитан по другой "
+                f"сумме — {_txt(tab)} т, а форма — по сводке выбросов базы"
+                + (" без групп суммации" if self._group_mass() else ", как остальные документы")
+                + f": {_txt(total)} т; вывод о применимости проверьте по сводке"))
+        # ручная графа 7 меняет стр. 101, а порог — по сводке (ревью Х-43)
+        line = self._section1()[101]["g6"] or Decimal(0)
+        if not self._new_order() and abs(line - self._form_total_661()) > _TOL and abs(line - tab) > _TOL:
+            out.append(Issue(
+                "warning", "выбросы",
+                f"стр. 101 гр. 7 с данными, внесёнными вручную ({CLEANING_PLACE}), — "
+                f"{_txt(line)} т, а порог применимости 2-ТП (5/10 т) посчитан "
+                f"по сводке выбросов — {_txt(tab)} т: если числа по разные стороны порога, "
+                f"применимость «не определена» (вывод по сводке — {THRESHOLD_PLACE}); "
+                "проверьте ручные данные"))
+        for r in air:
+            if r["row"] == 102 and not r["solid"] and not r["state"]:
+                out.append(Issue(
+                    "warning", "вещества",
+                    f"агрегатное состояние вещества {r['code'] or '—'} «{r['name']}» в "
+                    "справочнике не найдено — в форме оно в строке 102 «твердые» по "
+                    "наименованию, в инвентаризации — в группе «жидкие и газообразные»; "
+                    "дополните справочник веществ"))
+            if r["row"] == 108 and r["solid"]:
+                out.append(Issue(
+                    "warning", "вещества",
+                    f"вещество {r['code']} «{r['name']}» по справочнику агрегатного состояния "
+                    "твёрдое (в инвентаризации — в группе «твердые»), а Указания к форме "
+                    "(контроль 13: его выброс в разделе 2 сравнивается со строкой 108) относят "
+                    "этот код к ЛОС — в форме оно в строке 108, а не 102"))
+        return out
+
+    def _tab_diff_issues(self, named: set[str]) -> list[Issue]:
+        """Вкладка ВЫБРОСЫ против сводки по каждому веществу формы — случаи,
+        которые меняют итог, но не названы остальными предупреждениями
+        (named — коды из mass_mismatch, расхождение > 5 %):
+          * вещество без разбивки по источникам записано во вкладке несколько
+            раз («0301» и «301», две строки одного кода) — сводка
+            (air_inventory._aggregate) берёт ОДНУ запись, первую с массой;
+            раньше форма складывала все строки вкладки;
+          * масса вкладки не равна Σ по источникам отчётной стадии в пределах
+            5 % (или вещество с источниками записано во вкладке дважды);
+          * вещество есть у источников отчётной стадии, а во вкладке его нет
+            (в форму и в порог применимости идёт с Σ по источникам);
+          * строка вкладки без кода и наименования — в сводку не входит.
+        Форма печатает сводку (итог одинаков во всех документах базы, по ней же
+        с волны ЗБ считается порог применимости — Х-43), но не молча: иначе
+        разница вкладки и формы остаётся без причины."""
+        tab: dict[str, list[Decimal]] = {}
+        nameless = Decimal("0")
+        for p in self.ctx.pollutants:
+            if p.medium != Medium.AIR:
+                continue
+            mass = _tot(p)
+            key = _key(p.code, p.name)
+            if not key:
+                nameless += mass
+            else:
+                tab.setdefault(key, []).append(mass)
+        dups: list[str] = []
+        diffs: list[str] = []
+        absent: list[str] = []
+        for r in self._air():
+            key = _key(r["code"], r["name"])
+            label = f"{r['code'] or '—'} «{r['name']}»"
+            if key not in tab:
+                if r["org"] is not None and r["t"]:
+                    absent.append(f"{label} — {_txt(r['t'])} т")
+                continue
+            recs = [m for m in tab[key] if m]          # записи с массой
+            total = sum(recs, Decimal("0"))
+            if abs(total - r["t"]) <= _EPS:
+                continue
+            if r["org"] is None:
+                # масса сводки — запись вкладки (разбивки по источникам нет)
+                if len(recs) > 1:
+                    dups.append(f"{label} — записей {len(recs)}, Σ {_txt(total)} т, в форме "
+                                f"{_txt(r['t'])} т")
+            elif r["code"] not in named:
+                diffs.append(f"{label} — по источникам {_txt(r['t'])} т, во вкладке "
+                             f"{_txt(total)} т" + (f" (записей {len(recs)})" if len(recs) > 1 else ""))
+        out: list[Issue] = []
+        if dups:
+            out.append(Issue(
+                "warning", "вещества",
+                "вещество записано во вкладке ВЫБРОСЫ несколько раз, а в сводку выбросов "
+                "(инвентаризация, НДВ, программа и отчёт ПЭК) и в форму идёт одна запись — "
+                "первая с массой: " + "; ".join(dups)
+                + " — объедините строки вкладки ВЫБРОСЫ в одну (если это выбросы разных "
+                  "источников — загрузите инвентаризацию выбросов с массами по источникам, "
+                  "вкладка ЗАГРУЗКА)"))
+        if diffs:
+            out.append(Issue(
+                "warning", "выбросы",
+                "масса во вкладке ВЫБРОСЫ не равна Σ по источникам отчётной стадии — в форму "
+                "идёт Σ по источникам, как в сводке инвентаризации: " + "; ".join(diffs)))
+        if absent:
+            out.append(Issue(
+                "warning", "вещества",
+                "вещества источников отчётной стадии, которых нет во вкладке ВЫБРОСЫ, в форму "
+                "идут с Σ по источникам, как в сводке инвентаризации (и порог применимости "
+                "формы считается с ними): " + "; ".join(absent)
+                + " — приведите вкладку ВЫБРОСЫ к источникам (ОЧИСТКА базы)"))
+        if nameless:
+            out.append(Issue(
+                "warning", "вещества",
+                f"во вкладке ВЫБРОСЫ есть строки без кода и наименования вещества (Σ "
+                f"{_txt(nameless)} т) — в сводку выбросов и в форму они не входят; укажите "
+                "вещество или удалите строки"))
+        return out
+
+    def _cleaning_issues(self) -> list[Issue]:
+        """ГОУ и графы 4–6 Раздела 1 (п. 18 Указаний): чего не хватает для
+        расчёта. Очистка отнесена к ИЗАВ, на котором стоит ГОУ, — так же
+        считает табл. 3.7 (4.4.1) инвентаризации (air_inventory._aggregate,
+        волна ЗБ, зона B3, Х-46), поэтому предупреждения «табл. 3.7 относит
+        очистку ко всему выбросу вещества — сверьте» здесь больше нет: оно
+        стало бы неправдой (равенство граф закреплено тестами
+        test_air_inventory.test_t37_cleaning_only_for_sources_with_gou и
+        test_tp2_air_summary.test_plant_with_gou_cleaning_columns)."""
+        from ecodoc.development import air_inventory as ai
+        out: list[Issue] = []
+        air = self._air()
+        cleaning = self._extra().get("cleaning") or {}
+
+        def by_hand(r: dict) -> bool:
+            """Графы 4–5 строки вещества заданы вручную — расчёт не печатается."""
+            ov = _manual_row(cleaning, r["row"])
+            return isinstance(ov, dict) and "g3" in ov and "g4" in ov
+
+        no_eff = sorted({lbl for r in air for lbl in r["no_eff"]})
+        if no_eff:
+            parts = [f"{r['code']}: {lbl} — {_txt(t)} т" for r in air
+                     for lbl, t in r["no_eff_out"].items()]
+            dash = sorted({str(r["row"]) for r in air if r["no_eff"] and not r["caught"]})
+            out.append(Issue(
+                "warning", "раздел 1",
+                f"у ГОУ {', '.join(no_eff)} не задана эффективность очистки (или она вне "
+                "0–100 %) — уловленное этими установками не рассчитано и в графу 5 не входит"
+                + (f" (в строках {', '.join(dash)} по их веществам — прочерк)" if dash else "")
+                + "; в графу 4 их вклад вошёл как выброс после ГОУ (поступило на очистку = "
+                  "выброс): " + "; ".join(parts) + " — укажите эффективность установки "
+                f"(фактическую или проектную: {GOU_PLACE}) или данные очистки строки ("
+                + CLEANING_PLACE + ")"))
+        # графы 4–5 — РАСЧЁТ от КПД, а не данные учёта (п. 18 Указаний: в гр. 5 —
+        # фактически уловленное за год): каждая установка, её КПД и числа —
+        # в предупреждении, а не молча в статформе
+        calc = [(r, c) for r in air if not by_hand(r) for c in r["calc"]]
+        if calc:
+            out.append(Issue(
+                "warning", "раздел 1",
+                "графы 4 «поступило на очистные сооружения» и 5 «уловлено и обезврежено» "
+                "раздела 1 — РАСЧЁТ программы по эффективности ГОУ (поступило = выброс после "
+                "ГОУ / (1 − эффективность), уловлено = поступило − выброс), а не данные учёта: "
+                + "; ".join(
+                    f"{r['code']} — {c['label']}, эффективность {c['kind']} {_pct(c['eff'])} %: "
+                    f"выброс после ГОУ {_txt(c['out'])} т → поступило {_txt(c['inc'])} т, "
+                    f"уловлено {_txt(c['caught'])} т" for r, c in calc)
+                + " — по п. 18 Указаний в графе 5 показывается фактически уловленное за "
+                  "отчётный год: сверьте с учётом работы ГОУ и при расхождении внесите данные "
+                  "строки вручную ("
+                + _json_place("ручные данные строки раздела 1 формы 2-ТП (воздух): g3 — графа 4, "
+                              "g4 — графа 5", '"tp2_air": {"cleaning": {"<строка>": '
+                                              '{"g3": "т", "g4": "т"}}}') + ")"))
+            design = {c["label"]: c["eff"] for _r, c in calc if c["kind"] == "проектная"}
+            if design:
+                out.append(Issue(
+                    "warning", "раздел 1",
+                    "фактическая эффективность ГОУ не задана — в расчёте граф 4–5 взята "
+                    "проектная: " + "; ".join(f"{lbl} — {_pct(e)} %" for lbl, e in design.items())
+                    + f" — укажите фактическую ({GOU_PLACE}) или данные учёта строки ("
+                    + CLEANING_PLACE + ")"))
+            share = {c["label"]: c["eff"] for _r, c in calc if c["eff"] <= 1}
+            if share:
+                out.append(Issue(
+                    "warning", "раздел 1",
+                    "эффективность ГОУ не больше 1 % — похоже, она записана долей, а не "
+                    "процентами: " + "; ".join(
+                        f"{lbl} — {_pct(e)} (программа считает как {_pct(e)} %: уловленное почти "
+                        f"нулевое; если это доля — укажите {_pct(e * 100)})"
+                        for lbl, e in share.items())
+                    + " — эффективность задаётся в процентах, как в табл. 3.7 инвентаризации"))
+        cleaned = any(r["out"] for r in air)
+        gous = ai.gou_list(self.ctx)
+        has = ai.has_gou(self.ctx)
+        # ГОУ, заведённая в базе, но не давшая ни тонны в графы 4–6, — не молча
+        # (иначе при двух установках одна «работает», вторая пропадает без слова)
+        unused = gou_unused(self.ctx, self._summary()) if air else []
+        if unused:
+            out.append(Issue(
+                "warning", "раздел 1",
+                "ГОУ не вошли в графы 4–6 раздела 1 — выброс их веществ показан без очистки: "
+                + "; ".join(unused)
+                + f" — проверьте № ИЗАВ и коды очищаемых веществ установки ({GOU_PLACE}) или "
+                  f"внесите данные очистки строки ({CLEANING_PLACE})"))
+        if air and not cleaned:
+            if unused:
+                pass                      # причины названы по каждой установке выше
+            elif gous or has:
+                out.append(Issue(
+                    "warning", "раздел 1",
+                    "ГОУ на объекте указаны, но не сказано, на каком ИЗАВ и какие вещества "
+                    "они очищают (№ ИЗАВ и коды веществ) — графы 4–6 раздела 1 прочерком, "
+                    f"весь выброс — без очистки; укажите это ({GOU_PLACE}) или данные очистки "
+                    f"строки ({CLEANING_PLACE})"))
+            elif has is None:
+                out.append(Issue(
+                    "warning", "раздел 1",
+                    "сведений о ГОУ в базе нет — графы "
+                    "4–6 раздела 1 прочерком, как при отсутствии очистных установок "
+                    "(п. 18 Указаний); если ГОУ есть — укажите их, № ИЗАВ и очищаемые "
+                    f"вещества ({GOU_PLACE})"))
+        return out
+
     # ---- Раздел 2: состав строк -------------------------------------------
-    def _sect2_candidates(self):
+    def _sect2_candidates(self) -> list[dict]:
         """Вещества, подлежащие отражению в Разделе 2: все, кроме SO2/CO/NOx
         (строки 104-106 Раздела 1 — сноска <2> к Разделу 2 бланка).
 
         Исключаем по строке Раздела 1, а не по коду: так отсекаются и старые
-        коды (3003/3332/3004) и «именные» SO2/CO/NOx. Но вещество из Перечня
-        (например, 0333 сероводород, который в Разделе 1 идёт в сернистые)
-        остаётся — Перечень требует его показать отдельно."""
-        return [p for p in self._air()
-                if _air_row(p) not in _SECT2_EXCLUDED_ROWS
-                or _code(p.code) in SECT2_SPECIFIC]
+        коды (3003/3332/3004) и «именные» SO2/CO/NOx. Вещество из Перечня,
+        попавшее в строки 104–106 по наименованию, остаётся — Перечень требует
+        его показать отдельно (тогда контроль 10 Указаний не сходится, и
+        validate() это называет; 0333 сероводород идёт в строку 109)."""
+        return [r for r in self._form_rows_661()
+                if r["row"] not in _SECT2_EXCLUDED_ROWS or r["code"] in SECT2_SPECIFIC]
 
-    def _sect2_other(self):
-        return [p for p in self._sect2_candidates()
-                if _code(p.code) not in SECT2_SPECIFIC]
+    def _sect2_other(self) -> list[dict]:
+        return [r for r in self._sect2_candidates() if r["code"] not in SECT2_SPECIFIC]
 
     def _section2(self) -> list[tuple[int, str, str, Decimal]]:
         """Строки Раздела 2: (№ строки, код ЗВ, наименование, выброс).
 
         Вещества Перечня — каждое своей строкой (одинаковые коды суммируются,
         название — по Перечню, как в бланке); остальные — одна строка 8888
-        суммарно (п. 19 Указаний). Нумерация 201, 202… по порядку."""
+        суммарно (п. 19 Указаний). Нумерация 201, 202… по порядку. Выброс —
+        напечатанные числа формы (p_t, три знака — п. 19 Указаний): те же, из
+        которых сложены строки Раздела 1, поэтому контроль 10 Указаний (стр.
+        101 гр. 7 = стр. 104 + 105 + 106 гр. 7 + Σ раздела 2) выполняется по
+        напечатанному."""
         by_code: dict[str, Decimal] = {}
-        for p in self._sect2_candidates():
-            c = _code(p.code)
-            if c in SECT2_SPECIFIC:
-                by_code[c] = by_code.get(c, Decimal("0")) + _tot(p)
+        for r in self._sect2_candidates():
+            if r["code"] in SECT2_SPECIFIC:
+                by_code[r["code"]] = by_code.get(r["code"], Decimal("0.000")) + r["p_t"]
         rows = []
         for i, c in enumerate(sorted(by_code), 201):
             rows.append((i, c, SECT2_SPECIFIC[c], by_code[c]))
         other = self._sect2_other()
         if other:
             rows.append((201 + len(rows), _OTHER_CODE, _OTHER_NAME,
-                         sum((_tot(p) for p in other), Decimal("0"))))
+                         sum((r["p_t"] for r in other), Decimal("0.000"))))
         return rows
 
     # ---- Раздел 3: строки 301-303 ------------------------------------------
     def _section3(self) -> list[tuple[int, str, dict]]:
         """Строки 301-303: (№, графа Б, {total, organized, allowed, fact}).
 
-        301 — из sources верхнего уровня (fact по умолчанию = сумма гр.7);
-        302/303 — из sources['pdv'] / sources['vsv']; без ввода — прочерки,
-        ничего не выдумываем (по п. 20 Указаний их заполняют только имеющие
-        разрешение на выброс)."""
+        301 — из sources верхнего уровня (fact по умолчанию = стр. 101 гр. 7,
+        т.е. Σ сводки с пересчётом NO в NO₂); 302/303 — из sources['pdv'] /
+        sources['vsv']; без ввода — прочерки, ничего не выдумываем (по п. 20
+        Указаний их заполняют только имеющие разрешение на выброс)."""
         src = self._extra().get("sources") or {}
-        total = sum((_tot(p) for p in self._air()), Decimal("0"))
+        if not isinstance(src, dict):
+            src = {}
+        total = self._section1()[101]["g6"]
         out = []
         for row, label, key in _SECT3_ROWS:
             d = src if key is None else (src.get(key) or {})
             vals = {k: d.get(k, "-") for k in ("total", "organized", "allowed", "fact")}
             if key is None and "fact" not in src:
-                vals["fact"] = total
+                vals["fact"] = total if total is not None else "-"
             out.append((row, label, vals))
         return out
 
     def render_xml(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        """XML — те же данные, что в печатной форме; при неподтверждённых
+        печатаемых реквизитах (К1) файл только ЧЕРНОВИК_*.xml, сами такие
+        поля пусты (причины — в validate(), в XML не пишутся)."""
+        out_path = self._out_path(out_path)
+        if self._new_order():
+            from .output589 import xml
+            return xml(self._form589(), out_path)
         o = self.ctx.organization
         e = self._extra()
         onv = self._onv()
-        root = etree.Element("Форма2ТПВоздух", version="0.4", ОКУД="0609012")
+        root = etree.Element("Форма2ТПВоздух", version="0.5", ОКУД="0609012")
         org = el(root, "Респондент")
         el(org, "Наименование", o.name)
-        el(org, "ПочтовыйАдрес", o.address)
-        el(org, "ИНН", o.inn)
-        el(org, "ОГРН", o.ogrn)
-        el(org, "ОКПО", o.okpo)
-        el(org, "ОКВЭД", o.okved)
+        el(org, "ПочтовыйАдрес", self._own("address", o.address))
+        el(org, "ИНН", self._own("inn", o.inn))
+        el(org, "ОГРН", self._own("ogrn", o.ogrn))
+        el(org, "ОКПО", self._own("okpo", o.okpo))
+        el(org, "ОКВЭД", self._own("okved", o.okved))
         el(org, "ОКТМО", o.oktmo)
+        if self.draft_reasons():
+            # сам факт черновика — в файле (без чужих значений в тексте, ЗБ-58)
+            reasons = []
+            if self._org_draft_reasons():
+                reasons.append("реквизиты организации не подтверждены: "
+                               + ", ".join(sorted({str(p.get("label") or "")
+                                                   for p in self._org_problems() if p.get("blocking")})))
+            el(root, "Черновик", " ".join(reasons))
         # ОНВ — форма подаётся по объекту (п. 14 Указаний)
         x = el(root, "ОНВ")
         el(x, "КодОНВ", onv["code"])
         el(x, "ОКТМО", onv["oktmo"])
         el(x, "ОКВЭД2", onv["okved"])
         el(root, "ОтчётныйГод", self.ctx.period.year)
-        # Раздел 1 — агрегация по строкам 101-109 (графы бланка 2-7 + гр.3)
+        # справочно: применимость формы и итог по сводке базы (ЗА-52) — то же,
+        # что на титуле печатной формы
+        app = self._applicability()
+        el(root, "Применимость", self._applicability_text(),
+           требуется={True: "да", False: "нет"}.get(app.get("applicable"), "не определено"))
+        el(root, "ИтогВыбросов", _plain(self._total()), веществ=str(len(self._air())),
+           единица=self._unit(), основа=self._basis())
+        if self._no_661():
+            el(root, "РасчётныйИтогФормы", _plain(self._form_total_661()), единица=self._unit(),
+               основа="Итог формы до ручных поправок, строка 106 в эквиваленте NO₂",
+               массаNO=_plain(self._no_661()), коэффициент=_plain(NOX_NO_FACTOR))
+        # Раздел 1 — агрегация по строкам 101-109 (графы бланка 2-7 + гр.3);
+        # прочерк — «-»
         r1 = el(root, "Раздел1", КодОНВ=onv["code"])
         for row, vals in sorted(self._section1().items()):
             x = el(r1, "Строка", код=str(row))
             el(x, "КодЗВ", _SECT1_ROWS[row][0])
-            el(x, "Отходит", _f(vals["g1"]))
-            el(x, "БезОчистки", _f(vals["g2"]))
-            el(x, "ОтОрганизованных",
-               "-" if vals["g7"] is None else _f(vals["g7"]))
-            el(x, "НаОчистные", _f(vals["g3"]))
-            el(x, "УловленоОбезврежено", _f(vals["g4"]))
-            el(x, "Утилизировано", _f(vals["g5"]))
-            el(x, "Выброшено", _f(vals["g6"]))
+            el(x, "Отходит", _xv(vals["g1"]))
+            el(x, "БезОчистки", _xv(vals["g2"]))
+            el(x, "ОтОрганизованных", _xv(vals["g7"]))
+            el(x, "НаОчистные", _xv(vals["g3"]))
+            el(x, "УловленоОбезврежено", _xv(vals["g4"]))
+            el(x, "Утилизировано", _xv(vals["g5"]))
+            el(x, "Выброшено", _xv(vals["g6"]))
         # Раздел 2 — специфические вещества (Перечень + 8888)
         r2 = el(root, "Раздел2", КодОНВ=onv["code"])
         for row, code, name, mass in self._section2():
@@ -490,44 +1599,74 @@ class TP2Air(Report):
 
     # агрегация выбросов в 9 строк 101-109 с графами потока очистки
     def _section1(self) -> dict:
+        """Строки 101-109: {номер: {g1…g7: Decimal | None}} — НАПЕЧАТАННЫЕ
+        числа формы (три знака, п. 18 Указаний); None — прочерк (явления
+        нет), 0,000 — явление есть, но меньше половины единицы.
+
+        Детальные строки — суммы напечатанных чисел веществ сводки
+        (summary_rows / _fit: p_t — гр. 7, p_raw — гр. 2 «минуя ГОУ», p_org —
+        его часть от организованных ИЗАВ или None, если разбивки нет, p_inc /
+        p_caught — поступило на очистку и уловлено); ручные данные
+        extra.tp2_air.cleaning — главнее (по строке, с тремя знаками; ноль и
+        «-» — прочерк); итоги 103 = Σ 104–109 и 101 = 102 + 103 — суммы
+        напечатанных строк (графа без значений во всех строках — прочерк и
+        в итоге), поэтому контроли 2 и 3 Указаний выполняются точно."""
         e = self._extra()
-        rows = {n: {f"g{i}": Decimal("0") for i in range(1, 7)}
-                for n in _SECT1_ROWS}
-        for n in rows:
-            # гр.3 бланка: источника в модели нет — None означает прочерк,
-            # ноль здесь был бы выдуманным «организованных источников нет»
+        rows = {n: dict.fromkeys(_KEYS) for n in _SECT1_ROWS}
+
+        def add(n: int, key: str, value: Decimal) -> None:
+            rows[n][key] = (rows[n][key] or Decimal("0.000")) + value
+
+        org_unknown: set[int] = set()
+        for r in self._form_rows_661():
+            n = r["row"]
+            add(n, "g6", r["p_t"])                     # гр.7 — всего выброшено
+            add(n, "g1", r["p_raw"] + (r["p_inc"] or 0))   # отходит (только XML)
+            if r["raw"]:
+                add(n, "g2", r["p_raw"])               # гр.2 — без очистки
+                if r["org"] is None or r["untyped"]:
+                    # нет разбивки по источникам / тип части ИЗАВ не определён
+                    org_unknown.add(n)
+                elif r["org"]:
+                    add(n, "g7", r["p_org"])           # гр.3 — от организованных
+            if r["out"]:
+                add(n, "g3", r["p_inc"])               # гр.4 — на очистку
+                if r["p_caught"] is not None:
+                    # гр.5 — уловлено установками с известным КПД (у ГОУ без
+                    # КПД уловленное неизвестно: её вклад в гр.4 = выбросу)
+                    add(n, "g4", r["p_caught"])
+        for n in org_unknown:
+            # часть веществ строки без разбивки по источникам (или от ИЗАВ, тип
+            # которого не определён) — гр.3 строки не известна целиком: прочерк
+            # (ноль или часть суммы были бы выдуманными). Итоги 103 / 101 при
+            # этом — Σ только заполненных строк (арифметика напечатанного
+            # сходится); что сумма неполная — validate() и титул (_org_gaps)
             rows[n]["g7"] = None
-        for p in self._air():
-            emitted = _tot(p)          # гр.7 бланка — всего выброшено
-            row = _air_row(p)
-            # без данных ГОУ: отходит(g1)=без очистки(g2)=выброшено(g6)
-            rows[row]["g1"] += emitted
-            rows[row]["g2"] += emitted
-            rows[row]["g6"] += emitted
         # применить фактические данные очистки, если заданы (по строке)
         for row, ov in (e.get("cleaning") or {}).items():
             try:
                 rr = rows[int(row)]
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, TypeError):
                 continue
-            for i in range(1, 8):
-                if f"g{i}" in ov:
-                    rr[f"g{i}"] = D(ov[f"g{i}"])
-        # 103 = сумма газообразных/жидких (104-109); 101 = 102 + 103
-        for g in ("g1", "g2", "g3", "g4", "g5", "g6"):
-            rows[103][g] = sum(rows[n][g] for n in (104, 105, 106, 107, 108, 109))
-            rows[101][g] = rows[102][g] + rows[103][g]
-        # гр.3 (g7) суммируется только по заполненным строкам; если её не
-        # вводили нигде — в итогах тоже прочерк, а не выдуманный ноль
-        v103 = [rows[n]["g7"] for n in (104, 105, 106, 107, 108, 109)
-                if rows[n]["g7"] is not None]
-        rows[103]["g7"] = sum(v103, Decimal("0")) if v103 else None
-        v101 = [rows[n]["g7"] for n in (102, 103) if rows[n]["g7"] is not None]
-        rows[101]["g7"] = sum(v101, Decimal("0")) if v101 else None
+            if not isinstance(ov, dict):
+                continue
+            for k in _KEYS:
+                if k in ov:
+                    val = _dec_or_none(ov[k])
+                    rr[k] = _r3(val) if val else None
+        # 103 = сумма газообразных/жидких (104-109); 101 = 102 + 103 — по
+        # заполненным строкам: графу, которую не заполняли нигде, в итогах
+        # тоже прочерк, а не выдуманный ноль
+        for k in _KEYS:
+            rows[103][k] = _sum_known(rows[n][k] for n in _SECT1_GAS)
+            rows[101][k] = _sum_known(rows[n][k] for n in (102, 103))
         return rows
 
     def render_print(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
+        if self._new_order():
+            from .output589 import workbook
+            return workbook(self._form589(), out_path)
         wb = xlsx.new_workbook()
         self._title(wb)
         self._sect1(wb)
@@ -535,31 +1674,95 @@ class TP2Air(Report):
         self._sect3(wb)
         self._sect4(wb)
         self._sect5(wb)
+        self._stamp_not_required(wb)
         return xlsx.save(wb, out_path)
+
+    def _stamp_not_required(self, wb) -> None:
+        """Форма объекту не нужна (core/applicability: «не требуется») — книга
+        всё равно собирается справочно с тем же итогом, а первым листом идёт
+        «ВНИМАНИЕ» с причиной и итогом (формат gui/server.stamp_not_required:
+        повторный штамп сервера второй лист не добавит). Причина — текст
+        core/applicability в виде для документа (_doc_text); с волны ЗБ (Х-43)
+        модуль сам пишет число с запятой и подсказку словами, поэтому и
+        повторный штамп сервера (строка A1 — его текст) печатает то же.
+        Ручная стр. 101 или сомнительные массы вне сводки по другую сторону
+        порога — core/applicability даёт «не определено» (ревью Х-43), и
+        штампа нет; по ту же сторону — штамп с пометкой _threshold_note."""
+        from ecodoc.core import applicability
+        if self._applicability().get("applicable") is not False:
+            return
+        warn = _doc_text(applicability.warning_for(self.ctx, self.code))
+        if not warn:
+            return
+        ws = wb.create_sheet(STAMP_SHEET, 0)
+        text = "ВНИМАНИЕ: " + warn[:1].upper() + warn[1:]
+        ws["A1"] = text
+        ws["A1"].font = Font(bold=True, color="C00000", size=12)
+        ws["A1"].alignment = Alignment(wrap_text=True, vertical="top")
+        note = self._threshold_note()
+        ws["A3"] = (self._applicability_text() if self._new_order() else
+                    "Справочно: форма заполнена по данным базы — итог выбросов "
+                    + self._total_text() + (f"; {note}" if note else "") + ".")
+        ws["A3"].alignment = Alignment(wrap_text=True, vertical="top")
+        ws["A5"] = "Сам документ — на следующих листах книги."
+        ws.column_dimensions["A"].width = 110
+        ws.row_dimensions[1].height = 16 * (len(text) // 95 + 1) + 4
+        ws.row_dimensions[3].height = 15 * (len(str(ws["A3"].value)) // 100 + 1) + 4
+        # открывается первым и один (несколько выделенных листов Excel открыл
+        # бы группой — правка ушла бы во все листы)
+        for s in wb.worksheets:
+            s.sheet_view.tabSelected = False
+        ws.sheet_view.tabSelected = True
+        wb.active = 0
 
     def _title(self, wb):
         o = self.ctx.organization
         onv = self._onv()
+        year = self.ctx.period.year
         ws = wb.create_sheet("Титул")
         xlsx.widths(ws, {"A": 34, "B": 52})
+        # срок — по п. 2 и 9 Указаний: не позднее 22 января года, следующего
+        # за отчётным, через «Личный кабинет» Росприроднадзора (раньше здесь
+        # стоял «за 2025 — до 22.01.2026» для любого года)
+        due = (f"до 22.01.{int(year) + 1}" if year
+               else "не позднее 22 января года, следующего за отчётным")
         rows = [
             ("СВЕДЕНИЯ ОБ ОХРАНЕ АТМОСФЕРНОГО ВОЗДУХА (2-ТП (воздух))", ""),
-            ("Отчётный год", self.ctx.period.year),
+            ("Отчётный год", year),
             (_ORDER, ""),
             ("Наименование отчитывающейся организации", o.name),
-            ("Почтовый адрес", o.address or ""),
+            # реквизит, не подтверждённый стражем (чужой / расходится с выпиской
+            # НВОС или карточкой), не печатается — прочерк (К1)
+            ("Почтовый адрес", self._own("address", o.address or "", "-")),
             ("Код формы по ОКУД", "0609012"),
-            ("Код отчитывающейся организации по ОКПО", o.okpo),
-            ("ОГРН", o.ogrn),
-            ("ИНН", o.inn),
+            ("Код отчитывающейся организации по ОКПО", self._own("okpo", o.okpo, "-")),
+            ("ОГРН", self._own("ogrn", o.ogrn, "-")),
+            ("ИНН", self._own("inn", o.inn, "-")),
             ("Код ОНВ (форма — по каждому объекту)", onv["code"]),
-            ("Срок (за 2025)", "до 22.01.2026, электронно с УКЭП через ЛКПП РПН"),
+            (f"Срок (за {year})" if year else "Срок",
+             f"{due}, электронно с УКЭП через ЛКПП РПН"),
+            # справочно (не графы бланка): итог по сводке базы и применимость
+            ("Справочно: итог выбросов в форме", self._total_text()),
+            ("Справочно: применимость формы", self._applicability_text()),
         ]
+        if self._rounding_text():
+            rows.append(("Справочно: округление", self._rounding_text()))
+        if self._org_gap_text():
+            # итог графы 3 сложен не из всех строк — сказано в самом документе
+            rows.append(("Справочно: графа 3 раздела 1", self._org_gap_text()))
+        if self.draft_reasons():
+            rows.append(("Справочно: ЧЕРНОВИК — не для подачи" if self._new_order()
+                         else "Справочно: ЧЕРНОВИК — реквизиты организации не подтверждены",
+                         "; ".join(self.draft_reasons())))
         for i, (k, v) in enumerate(rows, 1):
             a = ws.cell(row=i, column=1, value=k)
-            ws.cell(row=i, column=2, value=v)
+            b = ws.cell(row=i, column=2, value=v)
             if i == 1:
                 a.font = xlsx.BOLD
+            if str(k).startswith("Справочно"):
+                a.alignment = Alignment(wrap_text=True, vertical="top")
+                b.alignment = Alignment(wrap_text=True, vertical="top")
+                ws.row_dimensions[i].height = 15 * (len(str(v)) // 50 + 1)
 
     def _onv_header(self, ws, last_col: str, with_oktmo_okved: bool) -> None:
         """Строка 2 каждого раздела — «Код ОНВ» (и в Разделе 1 — ОКТМО ОНВ /
@@ -576,7 +1779,9 @@ class TP2Air(Report):
 
         Состав и порядок граф — из официального бланка (шапка «А 1 Б 2 3 4 5
         6 7»): код ЗВ, «в т.ч. от организованных», поток очистки. Граф
-        «отходит от источников» и «ПДВ/ВСВ» в бланке № 661 НЕТ."""
+        «отходит от источников» и «ПДВ/ВСВ» в бланке № 661 НЕТ. Массы —
+        числом (полное значение сводки), показ — три знака (п. 18 Указаний);
+        нет значения — прочерк."""
         ws = wb.create_sheet("Раздел 1")
         xlsx.widths(ws, {"A": 7, "B": 11, "C": 30, "D": 13, "E": 16, "F": 13,
                          "G": 14, "H": 13, "I": 14})
@@ -607,12 +1812,12 @@ class TP2Air(Report):
             xlsx.cell(ws, f"A{r}", row)
             xlsx.cell(ws, f"B{r}", zv_code)
             xlsx.cell(ws, f"C{r}", label, align="left")
-            xlsx.cell(ws, f"D{r}", float(v["g2"]))
-            xlsx.cell(ws, f"E{r}", "-" if v["g7"] is None else float(v["g7"]))
-            xlsx.cell(ws, f"F{r}", float(v["g3"]))
-            xlsx.cell(ws, f"G{r}", float(v["g4"]))
-            xlsx.cell(ws, f"H{r}", float(v["g5"]))
-            xlsx.cell(ws, f"I{r}", float(v["g6"]))
+            for col, key in (("D", "g2"), ("E", "g7"), ("F", "g3"), ("G", "g4"),
+                             ("H", "g5"), ("I", "g6")):
+                value = v[key]
+                if row == 101 and key == "g6":
+                    value = self._anchor(value)        # стр. 101 гр. 7 — полная Σ сводки
+                _mass_cell(ws, f"{col}{r}", value)
             r += 1
 
     def _sect2(self, wb):
@@ -636,7 +1841,7 @@ class TP2Air(Report):
             xlsx.cell(ws, f"A{r}", row)
             xlsx.cell(ws, f"B{r}", code)
             xlsx.cell(ws, f"C{r}", name, align="left")
-            xlsx.cell(ws, f"D{r}", float(mass))
+            _mass_cell(ws, f"D{r}", mass)
             r += 1
 
     def _sect3(self, wb):
@@ -660,12 +1865,20 @@ class TP2Air(Report):
             xlsx.cell(ws, f"{chr(65 + i)}4", num, size=9)
         r = 5
         for row, label, v in self._section3():
+            fact = v["fact"]
+            if row == 301 and isinstance(fact, Decimal):
+                # факт по умолчанию (= стр. 101 гр. 7) — полная Σ сводки, как
+                # в ячейке стр. 101 гр. 7; ручной ввод печатается как введён
+                fact = self._anchor(fact)
             xlsx.cell(ws, f"A{r}", row)
             xlsx.cell(ws, f"B{r}", label, align="left")
             xlsx.cell(ws, f"C{r}", _cellnum(v["total"]))
             xlsx.cell(ws, f"D{r}", _cellnum(v["organized"]))
             xlsx.cell(ws, f"E{r}", _cellnum(v["allowed"]))
-            xlsx.cell(ws, f"F{r}", _cellnum(v["fact"]))
+            xlsx.cell(ws, f"F{r}", _cellnum(fact))
+            for col in ("E", "F"):
+                if isinstance(ws[f"{col}{r}"].value, float):
+                    ws[f"{col}{r}"].number_format = _MASS_FORMAT
             r += 1
 
     def _sect4(self, wb):
@@ -750,8 +1963,448 @@ class TP2Air(Report):
             r += 1
 
 
+# ── сводка выбросов базы → строки формы ─────────────────────────────────
+
+def _t(value) -> Decimal:
+    """Масса сводки/источника (float air_inventory или строка базы) → Decimal
+    без шума float: до 10 знаков (как <МассаВсего> XML отчёта ПЭК)."""
+    from ecodoc.development.air_inventory import fmt
+    s = fmt(value, 10)
+    try:
+        return Decimal(s) if s else Decimal("0")
+    except Exception:
+        return Decimal("0")
+
+
+def _key(code, name) -> str:
+    """Ключ вещества — как в air_inventory._aggregate (код к четырём цифрам,
+    без кода — наименование)."""
+    from ecodoc.core import sanitize
+    return sanitize.norm_code(code) or str(code or "") or str(name or "").lower()
+
+
+def _izav_no(value) -> str:
+    """№ ИЗАВ для сопоставления ГОУ с источником: «0002» ≡ «2»."""
+    s = str(value or "").strip()
+    return s.lstrip("0") or ("0" if s else "")
+
+
+def _src_org(s: dict) -> bool | None:
+    """Тип ИЗАВ для графы 3 раздела 1: True — организованный, False —
+    неорганизованный, None — тип НЕ ОПРЕДЕЛЁН (и по умолчанию организованным
+    источник не считается: раньше ИЗАВ «В1» без типа молча шёл в графу 3).
+
+    air_inventory.sources уже выставил kind по номеру (0001–5999 —
+    организованные, 6001–9999 — неорганизованные), иначе — как записано в
+    базе («организованный» / «неорганизованный»; вид «точечный» / «площадной»
+    в том же поле читается так же). Иное или пустое значение: записанный код
+    типа ИЗАВ (классификация УПРЗА, parsers/oos_air_tables: 1 точечный,
+    3 неорганизованный … — то же правило, каким приём ставит kind) и, при
+    пустом kind, записанный вид источника; иначе тип неизвестен.
+
+    Правило — ОБЩЕЕ с инвентаризацией выбросов (волна ЗБ, зона B3, Х-47):
+    само оно живёт в air_inventory.source_org, здесь — вызов, чтобы графа 3
+    формы и «в т. ч. от организованных» табл. 3.7 (4.4.1) инвентаризации
+    считались по одному ответу."""
+    from ecodoc.development.air_inventory import source_org
+    return source_org(s)
+
+
+def _izav_label(s: dict) -> str:
+    """ИЗАВ в тексте предупреждения: «ИЗАВ В1 «Труба котельной»»."""
+    num = str(s.get("number") or "").strip()
+    name = str(s.get("name") or "").strip()
+    return ("ИЗАВ " + num if num else "ИЗАВ без номера") + (f" «{name}»" if name else "")
+
+
+def _gou_label(g: dict) -> str:
+    name = str(g.get("name") or g.get("type") or "ГОУ").strip()
+    izav = str(g.get("izav") or "").strip()
+    return f"«{name}»" + (f" (ИЗАВ {izav})" if izav else "")
+
+
+def _gou_codes(g: dict) -> set[str]:
+    """Коды веществ, которые очищает ГОУ (pollutants: [{code, name}] — как
+    табл. 3.6/3.7 инвентаризации)."""
+    return {_code(sub.get("code")) for sub in (g.get("pollutants") or [])
+            if isinstance(sub, dict) and sub.get("code")}
+
+
+def _eff(g: dict) -> tuple[Decimal | None, str]:
+    """(эффективность ГОУ в %, какая взята) — правило refdata.
+    gou_efficiency_value: фактическая, при её отсутствии проектная; «какая» —
+    'фактическая' | 'проектная' | '' (не задана). Проценты как записаны (доля
+    0–1 не пересчитывается — так же считает табл. 3.7 инвентаризации)."""
+    from ecodoc.core import refdata
+    value = refdata.gou_efficiency_value(g)
+    if value is None:
+        return None, ""
+    only_actual = {k: v for k, v in g.items() if k not in refdata.GOU_EFF_KEYS["design"]}
+    kind = "фактическая" if refdata.gou_efficiency_value(only_actual) is not None else "проектная"
+    return value, kind
+
+
+def _cleaning(t: Decimal, g: dict) -> tuple[Decimal, bool]:
+    """(поступило на очистку, КПД известен) для выброса t после ГОУ g:
+    поступило = t / (1 − КПД), КПД — refdata.gou_efficiency_value
+    (фактический, иначе проектный, %); не задан или вне (0; 100) — поступило
+    = t (как табл. 3.7 инвентаризации), уловлено не считается."""
+    eff = _eff(g)[0]
+    if eff is None or not (Decimal("0") < eff < Decimal("100")):
+        return t, False
+    return (t * Decimal("100") / (Decimal("100") - eff)).quantize(_Q), True
+
+
+def _account(m: dict, t: Decimal, g: dict) -> None:
+    """Учесть выброс t, прошедший ГОУ g, в накопителе вещества m: «после
+    ГОУ», «поступило», а уловленное — ТОЛЬКО по установке с известным КПД
+    (у ГОУ без КПД поступило = выброс, уловленное неизвестно и в гр. 5 не
+    идёт; уловленное другой установкой на том же веществе при этом не
+    теряется). Расчёт по каждой установке запоминается (calc / no_eff_out) —
+    его называет validate()."""
+    inc, ok = _cleaning(t, g)
+    label = _gou_label(g)
+    m["out"] += t
+    m["inc"] += inc
+    if label not in m["gou"]:
+        m["gou"].append(label)
+    if ok:
+        eff, kind = _eff(g)
+        c = m["calc"].setdefault(label, {"label": label, "eff": eff, "kind": kind,
+                                         "out": Decimal(0), "inc": Decimal(0),
+                                         "caught": Decimal(0)})
+        c["out"] += t
+        c["inc"] += inc
+        c["caught"] += inc - t
+        m["caught"] += inc - t
+    else:
+        if label not in m["no_eff"]:
+            m["no_eff"].append(label)
+        m["no_eff_out"][label] = m["no_eff_out"].get(label, Decimal(0)) + t
+
+
+def _r3(v: Decimal) -> Decimal:
+    """Число формы: три знака после запятой (п. 18–20 Указаний)."""
+    return v.quantize(_Q3, rounding=ROUND_HALF_UP)
+
+
+def _fit(rows: list[dict], *, target: Decimal | None = None) -> None:
+    """Напечатанные числа веществ формы (ключи p_*: три знака) — так, чтобы
+    арифметика формы сходилась по НАПЕЧАТАННОМУ (контроли Указаний 1–3, 10,
+    11). Без target округляется итог переданных масс. При пересчёте NO
+    строка 106 отдельно округлена до трёх знаков, target задаёт разность
+    показанного итога формы и строки 106.
+
+    p_t (гр. 7): массы округляются до 0,001 т с увязкой итога — метод
+    наибольших остатков: Σ p_t = округлённой Σ точных масс. Когда обычное
+    округление (ROUND_HALF_UP) каждой массы уже даёт эту сумму, p_t — оно и
+    есть; иначе минимальное число веществ у границы округления округляется в
+    другую сторону (flip=True; |p_t − t| < 0,001 т) — их называет validate().
+    Остальные графы — от p_t: p_raw (гр. 2) ≤ p_t; p_out = p_t − p_raw (после
+    ГОУ); p_org (гр. 3) ≤ p_raw; p_caught (гр. 5) — округлённое уловленное
+    (None — КПД ни одной ГОУ вещества не известен); p_inc (гр. 4) = p_out +
+    p_caught, поэтому гр. 7 = гр. 2 + гр. 4 − гр. 5 выполняется точно. None —
+    явления нет (прочерк); 0,000 — есть, но меньше половины единицы."""
+    zero = Decimal("0.000")
+    units = [r for r in rows if not r["sum_group"]]
+    for r in rows:
+        r.update(p_t=zero, p_raw=zero, p_out=zero, p_org=None, p_inc=None,
+                 p_caught=None, flip=False)
+    if not units:
+        return
+    total = sum((r["t"] for r in units), Decimal(0))
+    scaled = [r["t"] * 1000 for r in units]
+    floors = [int(s.to_integral_value(rounding=ROUND_FLOOR)) for s in scaled]
+    # При отдельном округлении NOx остаток итога распределяется между
+    # другими составляющими, каждый результат отклоняется менее чем на 0,001 т.
+    need = int((_r3(total) if target is None else target) * 1000) - sum(floors)
+    need = max(0, min(len(units), need))
+    order = sorted(range(len(units)), key=lambda i: (scaled[i] - floors[i], units[i]["t"], -i),
+                   reverse=True)
+    up = set(order[:need])
+    for i, r in enumerate(units):
+        p_t = (Decimal(floors[i] + (1 if i in up else 0)) / 1000).quantize(_Q3)
+        raw, out, org = r["raw"], r["out"], r["org"]
+        if not out:
+            p_raw = p_t
+        elif not raw:
+            p_raw = zero
+        else:
+            p_raw = min(_r3(raw), p_t)
+        p_out = p_t - p_raw
+        if org is None or r.get("untyped"):
+            # разбивки по источникам нет или тип части ИЗАВ не определён —
+            # гр. 3 вещества неизвестна (не ноль)
+            p_org = None
+        elif org >= raw:
+            p_org = p_raw
+        elif not org:
+            p_org = zero
+        else:
+            p_org = min(_r3(org), p_raw)
+        p_caught = _r3(r["caught"]) if r["caught"] else None
+        r.update(p_t=p_t, p_raw=p_raw, p_out=p_out, p_org=p_org, p_caught=p_caught,
+                 p_inc=(p_out + (p_caught or zero)) if out else None,
+                 flip=p_t != _r3(r["t"]))
+
+
+def summary_rows(ctx) -> list[dict]:
+    """Вещества 2-ТП (воздух) — ОДНА сводка выбросов на все документы базы
+    (ЗА-52, ИНВ-4): air_inventory.substance_totals (перечень и т — Σ по
+    источникам отчётной стадии, правило включения — там же: вещество
+    вкладки ВЫБРОСЫ без источника отчётной стадии при заданной стадии не
+    идёт, 0401-дубль 2732/2704 выброшен, у завода без стадии — масса
+    вкладки), разложенная по графам Раздела 1 по источникам
+    (air_inventory.sources) и ГОУ (air_inventory.gou_list).
+
+    Строка: code (четыре цифры), name, t (Decimal, гр. 7 — масса сводки),
+    raw (минуя ГОУ, гр. 2), org (часть raw от организованных ИЗАВ — 0001–5999
+    / «организованный»; None — у вещества нет разбивки по источникам),
+    untyped ({ИЗАВ, тип которого не определён (_src_org): его выброс вещества
+    минуя ГОУ} — в org он не входит, гр. 3 вещества при этом неизвестна), out
+    (выброс после ГОУ), inc (поступило на очистку, гр. 4), caught (уловлено,
+    гр. 5 — Σ по установкам с известным КПД), calc (расчёт по каждой такой
+    установке: label, eff, kind «фактическая» / «проектная», out, inc,
+    caught), no_eff (ГОУ без КПД — их уловленное не считается), no_eff_out
+    ({ГОУ без КПД: её выброс, вошедший в гр. 4 как «поступило»}), gou (ГОУ
+    вещества), partial (ГОУ стоит не на всех ИЗАВ вещества: часть выброса
+    идёт на очистку, часть — минуя её; табл. 3.7 инвентаризации раскладывает
+    так же — air_inventory._aggregate, Х-46), from_sources, solid, state
+    (air_inventory.substance_ref: справочник + ручные сведения объекта), sum_group, row
+    (строка Раздела 1) и напечатанные числа формы p_t, p_raw, p_out, p_org,
+    p_inc, p_caught, flip (три знака, увязка округления — _fit)."""
+    from ecodoc.core import sanitize
+    from ecodoc.development import air_inventory as ai
+    by_izav: dict[str, list[dict]] = {}
+    whole: list[dict] = []           # ГОУ без № ИЗАВ — ко всему выбросу вещества
+    for g in ai.gou_list(ctx):
+        num = _izav_no(g.get("izav"))
+        (by_izav.setdefault(num, []) if num else whole).append(g)
+
+    def blank() -> dict:
+        return {"src_t": Decimal(0), "raw": Decimal(0), "org": Decimal(0),
+                "out": Decimal(0), "inc": Decimal(0), "caught": Decimal(0), "gou": [],
+                "no_eff": [], "no_eff_out": {}, "calc": {}, "untyped": {}}
+
+    per: dict[str, dict] = {}
+    for s in ai.sources(ctx):
+        org = _src_org(s)             # True / False / None — тип ИЗАВ не определён
+        gous = by_izav.get(_izav_no(s.get("number")), []) + whole
+        for p in s.get("pollutants") or []:
+            k = _key(p.get("code"), p.get("name"))
+            if not k:
+                continue
+            t = _t(p.get("t_year"))
+            m = per.setdefault(k, blank())
+            m["src_t"] += t
+            code = _code(p.get("code"))
+            g = next((x for x in gous if code and code in _gou_codes(x)), None)
+            if g is None:
+                m["raw"] += t
+                if org:
+                    m["org"] += t
+                elif org is None and t:
+                    # тип источника неизвестен — в графу 3 его выброс не
+                    # относится, но и «не организованным» не объявляется
+                    label = _izav_label(s)
+                    m["untyped"][label] = m["untyped"].get(label, Decimal(0)) + t
+                continue
+            _account(m, t, g)
+    out = []
+    for r in ai.substance_totals(ctx):
+        code = _code(r.get("code"))
+        name = str(r.get("name") or "")
+        t = _t(r.get("t_year"))
+        m = per.get(_key(r.get("code"), name))
+        row = {"code": code, "name": name, "t": t,
+               "from_sources": bool(r.get("from_sources")),
+               "solid": bool(r.get("solid")), "state": str(r.get("state") or ""),
+               "sum_group": sanitize.is_sum_group(code),
+               "raw": t, "org": None, "out": Decimal(0), "inc": Decimal(0),
+               "caught": Decimal(0), "calc": [], "no_eff": [], "no_eff_out": {},
+               "gou": [], "partial": False, "untyped": {}}
+        if row["from_sources"] and m and m["src_t"] > 0:
+            # масса сводки = Σ источников: «минуя ГОУ» — остаток после ГОУ,
+            # чтобы гр.2 + гр.4 − гр.5 = гр.7 сходилось точно
+            row.update(out=m["out"], inc=m["inc"], caught=m["caught"],
+                       calc=list(m["calc"].values()), no_eff=list(m["no_eff"]),
+                       no_eff_out=dict(m["no_eff_out"]),
+                       gou=list(m["gou"]), raw=_nz(t - m["out"]), org=m["org"],
+                       untyped=dict(m["untyped"]))
+            if m["out"] and row["raw"]:
+                row["partial"] = True
+        else:
+            # масса вкладки без разбивки по источникам: очистка — только ГОУ
+            # без № ИЗАВ с этим веществом (как табл. 3.7), иначе без очистки
+            g = next((x for x in whole if code and code in _gou_codes(x)), None)
+            if g is not None:
+                m = blank()
+                _account(m, t, g)
+                row.update(out=t, inc=m["inc"], caught=m["caught"], raw=Decimal(0),
+                           calc=list(m["calc"].values()), gou=list(m["gou"]),
+                           no_eff=list(m["no_eff"]), no_eff_out=dict(m["no_eff_out"]))
+        row["row"] = _row_of(row)
+        out.append(row)
+    _fit(out)
+    return out
+
+
+def gou_unused(ctx, rows: list[dict] | None = None) -> list[str]:
+    """ГОУ базы (air_inventory.gou_list), которые summary_rows не отнёс ни к
+    одному выбросу, — с причиной по каждой: не указаны очищаемые вещества
+    (pollutants с кодами); ИЗАВ установки нет среди источников отчётной
+    стадии; у её ИЗАВ нет веществ из её перечня; у установки без № ИЗАВ нет
+    веществ в сводке. Правило сопоставления — то же, что в summary_rows
+    (ГОУ ↔ ИЗАВ по номеру, вещество по коду)."""
+    from ecodoc.development import air_inventory as ai
+    rows = summary_rows(ctx) if rows is None else rows
+    in_summary = {r["code"] for r in rows if not r["sum_group"]}
+    srcs = ai.sources(ctx)
+    out: list[str] = []
+    for g in ai.gou_list(ctx):
+        label = _gou_label(g)
+        codes = _gou_codes(g)
+        num = _izav_no(g.get("izav"))
+        if not codes:
+            out.append(f"{label} — не указаны очищаемые вещества (pollutants с кодами)")
+            continue
+        listed = ", ".join(sorted(codes))
+        if not num:
+            if not codes & in_summary:
+                out.append(f"{label} — её веществ ({listed}) в сводке выбросов нет")
+            continue
+        own = [s for s in srcs if _izav_no(s.get("number")) == num]
+        if not own:
+            out.append(f"{label} — этого ИЗАВ нет среди источников отчётной стадии")
+        elif not any(codes & {_code(p.get("code")) for p in s.get("pollutants") or []} for s in own):
+            out.append(f"{label} — у этого ИЗАВ нет её веществ ({listed})")
+        elif not sum((_t(p.get("t_year")) for s in own for p in s.get("pollutants") or []
+                      if _code(p.get("code")) in codes), Decimal(0)):
+            # вещество у источника есть, а массы т/год нет (только г/с): в форму
+            # оно идёт с массой вкладки ВЫБРОСЫ, отнести очистку не к чему
+            out.append(f"{label} — у этого ИЗАВ не указана масса её веществ ({listed}) в т/год, "
+                       "очистка не рассчитана")
+    return out
+
+
+def _row_of(r: dict) -> int:
+    """Строка Раздела 1 вещества сводки: код из контроля 13 Указаний
+    (_LOS_CODES) — 108 «ЛОС» при любом агрегатном состоянии справочника;
+    твёрдое по справочнику агрегатного состояния (refdata.air_state — как «в
+    т. ч. твердых» инвентаризации) — 102; газ — по коду/названию в 104–109
+    (код справочника формы «твёрдый», а справочник считает газом, — в 109
+    «прочие»); состояние неизвестно — по коду/названию (_air_row), как
+    раньше."""
+    if _code(r.get("code")) in _LOS_CODES:
+        return 108
+    if r.get("solid"):
+        return 102
+    row = _air_row(SimpleNamespace(code=r.get("code"), name=r.get("name")))
+    if r.get("state") == "gas" and row == 102:
+        return 109
+    return row
+
+
+def _izav_count(ctx) -> tuple[int, int, list[str]] | None:
+    """(ИЗАВ отчётной стадии, из них организованных, [ИЗАВ, тип которых не
+    определён]) по инвентаризации — для подсказки к Разделу 3 (сама графа без
+    ввода не заполняется). Источник без типа организованным не считается
+    (_src_org) — он назван отдельно."""
+    try:
+        from ecodoc.development import air_inventory as ai
+        srcs = [s for s in ai.sources(ctx) if s.get("pollutants")]
+    except Exception:
+        return None
+    if not srcs:
+        return None
+    kinds = [_src_org(s) for s in srcs]
+    return (len(srcs), sum(1 for k in kinds if k),
+            [_izav_label(s) for s, k in zip(srcs, kinds) if k is None])
+
+
+# ── числа формы ──────────────────────────────────────────────────────────
+
+def _nz(v: Decimal) -> Decimal:
+    """Остаток из вычитания: шум меньше 1e-9 т — ноль."""
+    return Decimal("0") if abs(v) < Decimal("1e-9") else v
+
+
+def _z(v) -> Decimal:
+    """Прочерк (None) в сверках — ноль."""
+    return v if isinstance(v, Decimal) else (D(v) if v not in (None, "", "-") else Decimal("0"))
+
+
+def _sum_known(values) -> Decimal | None:
+    """Σ заполненных значений графы; ни одного — None (прочерк)."""
+    vals = [v for v in values if v is not None]
+    return sum(vals, Decimal("0")) if vals else None
+
+
+def _short(sep: str, items: list[str], limit: int, what: str = "") -> str:
+    """Перечень в тексте предупреждения: первые limit, остальные — числом
+    («… и ещё 12 ИЗАВ»), чтобы сообщение о двадцати источниках читалось."""
+    if len(items) <= limit:
+        return sep.join(items)
+    return sep.join(items[:limit]) + f"{sep}… и ещё {len(items) - limit}" + (f" {what}" if what else "")
+
+
+def _manual_row(cleaning, n: int):
+    """Ручные данные строки n из extra.tp2_air.cleaning (ключ — «104» или 104)."""
+    if not isinstance(cleaning, dict):
+        return None
+    return cleaning.get(str(n), cleaning.get(n))
+
+
+def _pct(value) -> str:
+    """Эффективность ГОУ в тексте: «85», «87,5», «0,85»."""
+    from ecodoc.core import docx_base
+    return docx_base.num(value, empty="—")
+
+
+def _dec_or_none(value) -> Decimal | None:
+    """Ручное значение графы: «-»/пусто — прочерк (None), иначе число."""
+    if value is None or (isinstance(value, str) and value.strip() in ("", "-", "—", "–")):
+        return None
+    try:
+        return D(value)
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+
+
+def _plain(v) -> str:
+    """Decimal → запись с точкой без экспоненты и хвостовых нулей (XML)."""
+    d = v if isinstance(v, Decimal) else _z(v)
+    if d == 0:
+        return "0"
+    s = format(d.normalize(), "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _txt(value) -> str:
+    """Масса в тексте предупреждений: как у инвентаризации и отчёта ПЭК
+    (air_inventory.fmt — точка, до 10 знаков, без шума float)."""
+    from ecodoc.development.air_inventory import fmt
+    return fmt(value, 10) or "0"
+
+
 def _f(v) -> str:
     return f"{float(v):.3f}"
+
+
+def _xv(v) -> str:
+    """Графа Раздела 1 в XML: прочерк (None — явления нет) — «-», число — три
+    знака (0.000 — явление есть, но меньше половины единицы)."""
+    return "-" if v is None else _f(v)
+
+
+def _mass_cell(ws, coord: str, value) -> None:
+    """Масса в книге: прочерк (None) — «-»; число — напечатанное значение
+    формы, показ — три знака после запятой (п. 18–20 Указаний)."""
+    if value is None:
+        xlsx.cell(ws, coord, "-")
+        return
+    xlsx.cell(ws, coord, float(value))
+    ws[coord].number_format = _MASS_FORMAT
 
 
 def _num(v) -> str:
@@ -787,6 +2440,7 @@ def _code(value) -> str:
 
 
 def _tot(p) -> Decimal:
+    """Масса вещества вкладки ВЫБРОСЫ (норматив + лимит + сверх)."""
     return D(p.mass_norm) + D(p.mass_limit) + D(p.mass_over)
 
 
@@ -794,16 +2448,23 @@ def _tot(p) -> Decimal:
 # Коды нормализуются до четырёх цифр, иначе «301» из документа не находился
 # и вещество молча уезжало в строку 109 «прочие».
 _AIR_ROW_BY_CODE = {
-    "0330": 104, "0333": 104,          # диоксид серы, сероводород → сернистые
+    "0330": 104,                       # диоксид серы (строка 104 бланка — только он)
     "3003": 104,                       # «диоксид серы» из старых томов ПДВ
+    # сероводород — не диоксид серы: «прочие газообразные и жидкие» (п. 18
+    # Указаний: стр. 109 — всё, кроме перечисленного в стр. 104–108). В стр.
+    # 104 он считался бы дважды в контроле 10 Указаний (стр. 101 = 104 + 105 +
+    # 106 + Σ раздела 2): 0333 входит в Перечень раздела 2
+    "0333": 109,
     "0337": 105, "3332": 105,          # оксид углерода (3332 — старый код)
-    "0301": 106, "0304": 106,          # оксиды азота (в пересчёте на NO2)
+    "0012": 106, "0301": 106, "0304": 106,          # оксиды азота (в пересчёте на NO2)
     "3004": 106,                       # «диоксид азота» из старых томов ПДВ
     # твёрдые: взвешенные вещества, сажа, пыли неорганические и абразивная
     "2902": 102, "0328": 102, "2907": 102, "2908": 102, "2909": 102,
     "2930": 102, "0123": 102, "0143": 102, "0203": 102, "0316": 102,
-    # углеводороды (без ЛОС): предельные C1-C5, C6-C10, C12-C19, керосин
-    "2704": 107, "2732": 107, "2754": 107, "0410": 107, "0415": 107,
+    # углеводороды (без ЛОС): предельные C1-C5, C6-C10, C12-C19, керосин,
+    # метан (п. 18 Указаний: метан — в строку 107); бензин 2704 — ЛОС
+    # (_LOS_CODES, контроль 13), здесь его нет
+    "2732": 107, "2754": 107, "0410": 107, "0415": 107,
     "0416": 107, "0417": 107,
     # летучие органические соединения
     "1210": 108, "1325": 108, "0616": 108, "0621": 108, "1401": 108,
@@ -813,6 +2474,8 @@ _AIR_ROW_BY_CODE = {
 
 def _air_row(p) -> int:
     code = _code(getattr(p, "code", ""))
+    if code in _LOS_CODES:             # контроль 13 Указаний: эти коды — ЛОС
+        return 108
     if code in _AIR_ROW_BY_CODE:
         return _AIR_ROW_BY_CODE[code]
     name = (getattr(p, "name", "") or "").lower()

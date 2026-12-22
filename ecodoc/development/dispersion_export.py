@@ -92,6 +92,9 @@ def to_excel(sources: list[MapSource], out_path: str | Path,
             width = max((len(str(c.value)) for c in col if c.value), default=10)
             ws_.column_dimensions[col[0].column_letter].width = min(width + 2, 40)
 
+    # малые г/с и т/год без экспоненты в формате «Общий» (ПЛ-226)
+    from ecodoc.core import num
+    num.xlsx_plain(wb)
     wb.save(out_path)
     return out_path
 

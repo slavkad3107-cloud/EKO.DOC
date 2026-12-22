@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+from ecodoc.core.atomic import atomic_replace
+
 import json
 import os
 import re
@@ -93,6 +95,7 @@ class Check:
     problem: str = ""         # что не так, если не ok
     note: str = ""            # пояснение, когда проверить нечем
     name_mismatch: str = ""   # наше наименование разошлось с каталогом
+    stale: str = ""           # каталог, по которому сверяли, устарел (текст is_stale)
 
 
 def catalog() -> dict:
@@ -137,8 +140,33 @@ def structure_problem(code: str) -> str:
     return ""
 
 
+def _current_stale() -> str:
+    """is_stale() действующего каталога — с кэшем по тому же ключу, что и сам
+    каталог: check() зовут на каждый код, а обход 9 тыс. записей на каждый
+    вызов — лишняя работа. Пустой каталог здесь не «устаревший» (про это —
+    отдельная подсказка «каталог не загружен»)."""
+    cat = catalog()
+    if not cat.get("codes"):
+        return ""
+    key = _CACHE.get("key")
+    if _CACHE.get("stale_key") != key or "stale" not in _CACHE:
+        _CACHE["stale"] = is_stale(cat)
+        _CACHE["stale_key"] = key
+    return _CACHE["stale"]
+
+
+def _stale_note(why: str) -> str:
+    return (f"⚠ каталог ФККО, по которому идёт сверка, устарел: {why} — обновите "
+            f"каталог кнопкой «Обновить каталог ФККО»") if why else ""
+
+
 def check(code, name: str = "") -> Check:
-    """Проверить код по действующему каталогу (и наименование, если задано)."""
+    """Проверить код по действующему каталогу (и наименование, если задано).
+
+    Если сам действующий каталог — устаревшая редакция (is_stale), каждая
+    проверка несёт об этом предупреждение (поля stale и note): «код найден» в
+    отменённом ФККО ещё не значит «код действует», а «кода нет» — что код
+    неверен. Позиция «Исключен. - Приказ …» кода не подтверждает (ok=False)."""
     d = norm(code)
     problem = structure_problem(d)
     if problem:
@@ -148,6 +176,7 @@ def check(code, name: str = "") -> Check:
         # каталога нет — код не виноват: структура верна, сверить просто нечем
         return Check(code=d, ok=True, verified=False,
                      note="каталог ФККО не загружен — нажмите «Обновить каталог ФККО»")
+    stale = _current_stale()
     rec = cat.get(d)
     if not rec:
         if catalog().get("partial"):
@@ -162,14 +191,27 @@ def check(code, name: str = "") -> Check:
                      problem="кода нет в каталоге ФККО"
                              + (f" (снимок от {when})" if when else "")
                              + " — проверьте код; если он новый, обновите "
-                               "каталог кнопкой «Обновить каталог ФККО»")
+                               "каталог кнопкой «Обновить каталог ФККО»",
+                     note=_stale_note(stale), stale=stale)
+    if _excluded(rec):
+        # позиция «Исключен. - Приказ …» (сводная редакция или старый снимок):
+        # код в каталоге есть, но не действует — это не подтверждение
+        return Check(code=d, ok=False, verified=False,
+                     problem=f"код исключён из ФККО ({str(rec.get('name', '')).strip()[:90]}) "
+                             f"— подберите действующий код",
+                     note=_stale_note(stale), stale=stale)
     chk = Check(code=d, ok=True, verified=True, name=rec.get("name", ""),
-                hazard=int(rec.get("class") or 0))
+                hazard=int(rec.get("class") or 0),
+                note=_stale_note(stale), stale=stale)
     if name and chk.name:
         ours = re.sub(r"\s+", " ", name).strip().lower().replace("ё", "е")
         theirs = re.sub(r"\s+", " ", chk.name).strip().lower().replace("ё", "е")
         if ours and theirs and ours[:40] != theirs[:40]:
             chk.name_mismatch = chk.name
+            # расхождение наименования — главное сообщение строки: потребители
+            # берут «problem or note or …» (intake/insight.py), и предупреждение
+            # об устаревшем каталоге его заслоняло; оно остаётся в поле stale
+            chk.note = ""
     return chk
 
 
@@ -191,7 +233,7 @@ def suggest_by_name(name: str, limit: int = 3) -> list[dict]:
         return []
     out = []
     for code, rec in codes().items():
-        if code[-1] == "0":                 # групповые заголовки не предлагаем
+        if code[-1] == "0" or _excluded(rec):   # заголовки и исключённые не предлагаем
             continue
         cand = _words(rec.get("name", ""))
         if not cand:
@@ -218,7 +260,7 @@ def check_context(ctx) -> list[dict]:
         row = {"code": code, "ok": c.ok, "verified": c.verified,
                "problem": c.problem, "note": c.note,
                "catalog_name": c.name, "our_name": getattr(w, "name", ""),
-               "name_mismatch": c.name_mismatch,
+               "name_mismatch": c.name_mismatch, "stale": c.stale,
                "catalog_class": c.hazard,
                "our_class": int(getattr(w, "hazard_class", 0) or 0)}
         row["class_mismatch"] = bool(c.ok and c.hazard
@@ -244,9 +286,10 @@ def save(records: dict, source: str = "", partial: bool = False,
     partial=True — набор заведомо неполный (встроенный минимум или выборка):
     тогда отсутствие кода не считается ошибкой.
     stamp — отпечаток файла-источника, чтобы не перечитывать его каждый запуск.
-    origin — «forms» (подхвачен автоматически из папки «Формы») или «manual»
-    (пользователь загрузил файл/скачал сам). Автосинхронизация ручной каталог
-    не трогает: явное действие пользователя автоматика отменять не должна."""
+    origin — «forms» (подхвачен автоматически из папки «Формы»), «builtin»
+    (встроенный минимум seed_builtin) или «manual» (пользователь загрузил
+    файл/скачал сам). Автосинхронизация ручной каталог не трогает: явное
+    действие пользователя автоматика отменять не должна."""
     path = user_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"updated": date.today().isoformat(), "source": source,
@@ -257,7 +300,7 @@ def save(records: dict, source: str = "", partial: bool = False,
     tmp = path.with_suffix(f".tmp{os.getpid()}")
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        atomic_replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
     _CACHE.clear()
@@ -400,6 +443,7 @@ def load_file(path: str | Path) -> tuple[int, str]:
     # в справочник пишем только имя файла: сам справочник лежит в публичном
     # репозитории, полные пути с диска пользователя туда попадать не должны
     save(records, source=p.name, partial=len(records) < 1000)
+    _LAST_SYNC.clear()          # явная загрузка: «файл не применён» больше не так
     return len(records), str(p)
 
 
@@ -421,16 +465,84 @@ def find_in_forms() -> Path | None:
     return max(hits, key=lambda f: f.stat().st_mtime)
 
 
-def from_forms_folder() -> tuple[int, str] | None:
-    """Загрузить каталог из папки «Формы», если файл там нашёлся."""
+class StaleFormsFile(RuntimeError):
+    """Файл ФККО из «Форм» — устаревшая редакция: кнопка его сама не
+    применяет. Поднимается только from_forms_folder(ask=True) — для окна,
+    которое умеет спросить; текст — вопрос с обоими путями (скачать
+    действующий каталог с сайта РПН или применить файл явно). note — причина
+    без вопроса, path — файл, can_download — сеть ещё не пробовали."""
+
+    can_download = True
+
+    def __init__(self, note: str, path: str = "", why: str = "", kept: str = ""):
+        self.note = note
+        self.path = path
+        # что делать и путь — в начале: ответ кнопки сервер обрезает (400
+        # знаков), и обрезаться должен хвост причины, а не выбор
+        name = Path(path).name if path else "ФККО"
+        super().__init__(
+            f"Файл «{name}» из «Форм» — устаревшая редакция ФККО, не применён. "
+            f"Скачать действующий каталог с сайта Росприроднадзора или применить файл "
+            f"всё равно? Явно: укажите путь в окне «Обновить каталог ФККО»"
+            + (f": {path}" if path else "") + ". "
+            + (f"Оставлен {kept}. " if kept else "") + f"Причина: {why or note}")
+
+
+# Итог последней сверки с «Формами» (для плашки запуска): почему файл не
+# применён или что применён устаревший. Сбрасывается каждым sync_from_forms.
+_LAST_SYNC: dict = {}
+
+
+def last_sync_note() -> str:
+    """Причина, по которой последний sync_from_forms не применил файл ФККО из
+    «Форм» («файл «…» из папки «Формы» не применён: …; работаем по каталогу
+    программы от … (N кодов)»), или предупреждение, что применённый файл —
+    устаревшая редакция (первый запуск, действующий каталог был не лучше).
+    Пустая строка — сказать нечего."""
+    return str(_LAST_SYNC.get("note") or "")
+
+
+def _held_hint() -> str:
+    """Подсказка про файл из «Форм», который последняя сверка не применила
+    (устаревшая редакция), — для ошибок update(): без неё совет «положите
+    выгрузку в «Формы»» уводил бы к тому же самому файлу."""
+    held = str(_LAST_SYNC.get("held") or "")
+    if not held or not Path(held).exists():
+        return ""
+    what = _LAST_SYNC.get("what") or ""
+    return (f"Файл «{Path(held).name}» из «Форм» — устаревшая редакция ФККО, не применён; "
+            f"нужен именно он — укажите путь в окне «Обновить каталог ФККО»: {held}. "
+            f"Иначе замените его действующей выгрузкой. "
+            + (f"Работаем по каталогу {what}." if what else "Каталог ФККО не загружен.")
+            + (f" Причина: {_LAST_SYNC['why']}" if _LAST_SYNC.get("why") else ""))
+
+
+def from_forms_folder(confirm: bool = False, ask: bool = False) -> tuple[int, str] | None:
+    """Загрузить каталог из папки «Формы», если файл там нашёлся (кнопка
+    «Обновить каталог ФККО», gui/server.py::api_fkko_update).
+
+    Файл — устаревшая редакция (is_stale): без confirm=True он кнопкой не
+    применяется — ни поверх полного и свежего каталога (молча откатил бы его
+    к отменённому ФККО), ни поверх частичного/устаревшего (тот же файл
+    применялся бы при каждом нажатии, и до сети кнопка не доходила бы
+    никогда). Тогда возвращаем None, как будто годного файла в «Формах» нет:
+    кнопка идёт дальше — качать действующий каталог с сайта РПН (update()),
+    как и обещает её окно; причина — в last_sync_note(), а если и сеть не
+    выручит, ошибка update() назовёт файл и как применить его явно.
+    ask=True — вместо None поднять StaleFormsFile с вопросом (оба пути) — для
+    окна, которое умеет спросить. Явное «да» — путь к файлу в окне кнопки
+    (load_file, ручная загрузка) или вызов с confirm=True."""
     f = find_in_forms()
     if f is None:
         return None
-    n = sync_from_forms(force=True)
+    n = sync_from_forms(force=True, confirm=confirm)
+    if not n and _LAST_SYNC.get("held") and ask:
+        raise StaleFormsFile(_LAST_SYNC.get("note", ""), _LAST_SYNC["held"],
+                             why=_LAST_SYNC.get("why", ""), kept=_LAST_SYNC.get("kept", ""))
     return (n, str(f)) if n else None
 
 
-def sync_from_forms(force: bool = False) -> int:
+def sync_from_forms(force: bool = False, confirm: bool = False) -> int:
     """Подхватить каталог из «Форм», если он новее загруженного.
 
     Вызывается при запуске: пользователь кладёт свежую выгрузку ФККО в папку
@@ -439,12 +551,27 @@ def sync_from_forms(force: bool = False) -> int:
 
     Каталог, загруженный пользователем вручную (кнопкой или из сети), сама
     не трогает — иначе свежий справочник затирался бы старым файлом из
-    «Форм» при каждом запуске. Кнопка «Обновить каталог» зовёт с force=True."""
+    «Форм» при каждом запуске. Кнопка «Обновить каталог» зовёт с force=True.
+
+    Свежая дата файла ещё не значит свежее содержимое: у пользователя в
+    «Формах» лежит ФККО-2014 (7 499 кодов, позиции «Исключен. - Приказ …»).
+    Поэтому разобранный файл проверяется is_stale(); устаревшая редакция НЕ
+    заменяет полный и свежий действующий каталог при запуске, а кнопкой
+    (force) без confirm=True не применяется вовсе (кнопка идёт в сеть, см.
+    from_forms_folder); причина — в last_sync_note(). При запуске, когда
+    каталога нет или он сам частичный/устаревший, файл применяется, как
+    раньше, но его устаревание тоже попадает в last_sync_note(). Выборка
+    (меньше 1000 кодов) применяется, как раньше (is_stale частичный набор не
+    судит), но замену полного каталога выборкой last_sync_note() тоже
+    называет."""
+    _LAST_SYNC.clear()
     f = find_in_forms()
     if f is None:
         return 0
     cat = catalog()
-    if not force and cat.get("codes") and cat.get("origin", "forms") != "forms":
+    # «builtin» — встроенный минимум seed_builtin: явного выбора пользователя
+    # в нём нет, полная выгрузка из «Форм» должна его заменять сама
+    if not force and cat.get("codes") and cat.get("origin", "forms") not in ("forms", "builtin"):
         return 0                       # ручной каталог автоматом не заменяем
     try:
         st = f.stat()
@@ -455,7 +582,11 @@ def sync_from_forms(force: bool = False) -> int:
         return 0
     if not force and cat.get("stamp") == stamp:
         return 0                       # тот же файл — уже загружен
-    if not force and cat.get("codes"):
+    current = cat.get("codes") or {}
+    # действующий каталог полный и не устаревший — его есть что терять
+    current_good = bool(current) and not cat.get("partial") and _current_stale() == ""
+    older = False
+    if not force and current:
         # применяем только файл, который ДЕЙСТВИТЕЛЬНО новее действующего
         # каталога: выгрузка в «Формах» бывает древним снимком (у пользователя
         # лежал ФККО-2014 на 7499 кодов), и она не должна затирать свежий
@@ -464,7 +595,8 @@ def sync_from_forms(force: bool = False) -> int:
         file_day = _date.fromtimestamp(st.st_mtime).isoformat()
         # строго старше: файл того же дня — это свежая подмена, её принимаем
         # (изменение того же файла в тот же день ловится штампом выше)
-        if str(cat.get("updated", "")) > file_day:
+        older = str(cat.get("updated", "")) > file_day
+        if older and current_good:
             return 0
     try:
         records = parse_table(f) if f.suffix.lower() in (".xls", ".xlsx", ".xlsm") \
@@ -473,8 +605,44 @@ def sync_from_forms(force: bool = False) -> int:
         return 0
     if not records:
         return 0
-    save(records, source=f.name, partial=len(records) < 1000, stamp=stamp,
-         origin="forms")
+    partial = len(records) < 1000
+    # дата файла свежая, а содержимое? Смотрим на суть, как у действующего
+    # каталога: снимок отменённой редакции молча откатил бы 9 тыс. кодов
+    # к ФККО-2014, и коды отходов сверялись бы со старым перечнем
+    why = is_stale({"codes": records, "partial": partial})
+    if older and (why or partial):
+        # файл старше частичного/устаревшего действующего каталога берём только
+        # полным и свежим по содержимому — иначе это не улучшение
+        return 0
+    # кнопка (force) устаревший файл без confirm не применяет никогда: она — за
+    # действующим каталогом, и при частичном/устаревшем текущем каталоге тот же
+    # файл применялся бы на каждое нажатие, а до сети дело не доходило бы
+    if why and not confirm and (current_good or force):
+        what = ""
+        if current:
+            flags = ", ".join(x for x in (("частичный" if cat.get("partial") else ""),
+                                          ("устаревший" if _current_stale() else "")) if x)
+            what = (f"программы от {cat.get('updated') or '—'} ({len(current)} кодов"
+                    + (f", {flags}" if flags else "") + ")")
+        _LAST_SYNC.update(
+            note=f"файл «{f.name}» из папки «Формы» не применён: {why}; "
+                 + (f"работаем по каталогу {what}" if what else "каталог ФККО не загружен"),
+            held=str(f), why=why, what=what, kept=f"каталог {what}" if what else "")
+        return 0
+    save(records, source=f.name, partial=partial, stamp=stamp, origin="forms")
+    if partial and current_good:
+        # выборку is_stale не судит, и применяется она, как раньше (так задумано
+        # для «Форм»), но полный каталог ею заменён — говорим об этом
+        _LAST_SYNC["note"] = (f"каталог ФККО взят из файла «{f.name}» папки «Формы»: в нём "
+                              f"{len(records)} кодов — это выборка, а не полный каталог "
+                              f"(в действующем ФККО их около 9150); коды вне выборки "
+                              f"не проверяются")
+    elif why:
+        # применили, потому что лучше нет (первый запуск или действующий сам
+        # устарел), но говорим об этом — плашка запуска
+        _LAST_SYNC["note"] = (f"каталог ФККО взят из файла «{f.name}» папки «Формы» "
+                              f"({len(records)} кодов), но {why} — замените файл "
+                              f"действующей выгрузкой ФККО")
     return len(records)
 
 
@@ -487,9 +655,11 @@ def seed_builtin() -> int:
     if codes():
         return 0
     try:
-        found = from_forms_folder()
-        if found:
-            return found[0]
+        # каталога нет — сравнивать не с чем: файл из «Форм» берём и устаревший
+        # (confirm), но его устаревание — в last_sync_note() и в каждой проверке
+        n = sync_from_forms(force=True, confirm=True)
+        if n:
+            return n
     except Exception:
         pass
     try:
@@ -500,8 +670,17 @@ def seed_builtin() -> int:
     except Exception:
         records = {}
     if records:
-        save(records, source="встроенный справочник частых отходов", partial=True)
+        # origin «builtin», не «manual»: минимум ставит программа, а не
+        # пользователь, — полная выгрузка в «Формах» заменит его при запуске
+        save(records, source="встроенный справочник частых отходов", partial=True,
+             origin="builtin")
     return len(records)
+
+
+def _excluded(rec) -> bool:
+    """Позиция каталога — «Исключен. - Приказ …», а не вид отхода."""
+    name = str((rec or {}).get("name", "") if isinstance(rec, dict) else rec)
+    return "исключен" in name.lower().replace("ё", "е")[:12]
 
 
 def is_stale(cat: dict | None = None) -> str:
@@ -509,8 +688,12 @@ def is_stale(cat: dict | None = None) -> str:
 
     Каталог из файла пользователя может быть снимком отменённой редакции:
     дата файла свежая, а содержимое — многолетней давности. Смотрим на суть:
-    объём, маркеры последних приказов и строки «Исключен» (так помечали
-    позиции в ФККО, отменённом приказом № 242)."""
+    объём и маркеры последних приказов. Строки «Исключен» (так помечены
+    позиции в ФККО-2014, отменённом приказом № 242) сами по себе не довод:
+    сводная редакция действующего ФККО в справочных системах тоже показывает
+    позиции, исключённые поздними приказами, — и полная свежая выгрузка с ними
+    не должна отвергаться как «отменённая». Они уточняют диагноз, только когда
+    есть и другой признак (мало кодов или нет кодов последних приказов)."""
     cat = catalog() if cat is None else cat
     rec = cat.get("codes") or {}
     if not rec:
@@ -518,9 +701,8 @@ def is_stale(cat: dict | None = None) -> str:
     if cat.get("partial"):
         return ""                       # частичный — про свежесть не судим
     missing = [c for c in FRESH_MARKERS if c not in rec]
-    excluded = sum(1 for v in rec.values()
-                   if "исключен" in str(v.get("name", "")).lower()[:12])
-    if excluded:
+    excluded = sum(1 for v in rec.values() if _excluded(v))
+    if excluded and (missing or len(rec) < 9000):
         return (f"это снимок ОТМЕНЁННОГО каталога: в нём {excluded} позиций "
                 f"помечены «Исключен. — Приказ …». Действующий — "
                 f"{CURRENT_EDITION}")
@@ -603,21 +785,34 @@ def _rec(code: str, name: str) -> dict:
 
 
 def update(timeout: int = 30, progress=None) -> tuple[int, str]:
-    """Скачать действующий каталог с сайта РПН и сохранить."""
+    """Скачать действующий каталог с сайта РПН и сохранить.
+
+    Если перед этим кнопка не применила устаревший файл из «Форм»
+    (from_forms_folder), ошибка называет этот файл и как применить его явно:
+    совет «положите выгрузку в «Формы»» тут вёл бы по кругу. Подсказка идёт
+    сразу за сутью ошибки — ответ кнопки сервер обрезает до 400 знаков."""
+    hint = _held_hint()
     try:
         records = fetch_rpn(timeout=timeout, progress=progress)
     except Exception as e:
+        if hint:
+            raise RuntimeError(f"Каталог ФККО не обновлён: сайт Росприроднадзора не "
+                               f"ответил ({str(e)[:60]}). {hint}")
         raise RuntimeError(
             f"Не удалось скачать каталог ФККО с сайта Росприроднадзора "
             f"({RPN_PAGE}): {str(e)[:160]}. Проверьте интернет или положите "
             f"выгрузку ФККО в папку «Формы» — программа подхватит её сама.")
     if len(records) < 1000:
+        if hint:
+            raise RuntimeError(f"Каталог ФККО не обновлён: с сайта Росприроднадзора "
+                               f"получено всего {len(records)} кодов. {hint}")
         raise RuntimeError(
             f"С сайта Росприроднадзора получено всего {len(records)} кодов — "
             f"похоже, изменилась разметка страницы каталога. Загрузите "
             f"каталог файлом или сообщите разработчику.")
     save(records, source=f"rpn.gov.ru ({CURRENT_EDITION})",
          partial=False, stamp=f"rpn@{date.today().isoformat()}")
+    _LAST_SYNC.clear()          # «работаем по каталогу программы от …» больше не так
     return len(records), RPN_PAGE
 
 

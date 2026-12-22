@@ -12,6 +12,7 @@ import shutil
 import urllib.request
 
 from ecodoc.ai.config import AIConfig, DEFAULT_KEY_ENV, save_config
+from ecodoc.ai import freellm
 from ecodoc.ai.registry import is_ollama_cloud
 
 # порядок предпочтения локальных моделей для извлечения структурированных
@@ -41,6 +42,7 @@ PROVIDER_LABEL = {
     "gigachat": "GigaChat (Сбер, облако)",
     "yandexgpt": "YandexGPT (облако)",
     "ollama_cloud": "Ollama Cloud (облако ollama.com, бесплатный объём; ключ не нужен)",
+    "ovh": freellm.LABELS["ovh"],
     "ollama": "Ollama (локально, приватно)",
     "lmstudio": "LM Studio (локально)",
 }
@@ -56,7 +58,7 @@ KNOWN_MODELS = {
     # список пользователя (08.09.2026): бесплатные Nemotron впереди, Gemma 4
     # умеет картинки — для паспортов-сканов
     "openrouter": ["nvidia/nemotron-3-ultra-550b-a55b:free",
-                   "nvidia/nemotron-3-super-120b-a12b:free",
+                   "nvidia/nemotron-3.5-super-vl:free",   # super-120b:free снята 15.11.2026
                    "nvidia/nemotron-3.5-lightning:free",
                    "google/gemma-4-31b-it:free",          # умеет картинки — для паспортов
                    "deepseek/deepseek-chat",
@@ -67,7 +69,9 @@ KNOWN_MODELS = {
     # бесплатный тариф: ministral-14b/8b/3b и codestral; small/large — платно
     "mistral": ["ministral-14b-latest", "codestral-latest", "ministral-8b-latest",
                 "ministral-3b-latest", "mistral-small-latest", "mistral-large-latest"],
-    "gemini": ["gemini-flash-latest", "gemini-2.0-flash", "gemini-2.5-flash"],
+    # 15.11.2026: flash-latest зависает, 2.5-flash — 404 новым ключам (список — freellm)
+    "gemini": list(freellm.FREE_MODELS["gemini"]),
+    "ovh": list(freellm.OVH_MODELS),
     "openai": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "o3-mini"],
     "anthropic": ["claude-sonnet-5", "claude-haiku-4-5-20251001", "claude-opus-4-8"],
     "together": ["meta-llama/Llama-3.3-70B-Instruct-Turbo",
@@ -106,7 +110,8 @@ CLOUD_DEFAULT_MODEL = {
     "mistral": "ministral-14b-latest",         # входит в бесплатный тариф Mistral
     "openai": "gpt-4o-mini",
     "anthropic": "claude-sonnet-5",
-    "gemini": "gemini-flash-latest",
+    "gemini": freellm.FREE_MODELS["gemini"][0],
+    "ovh": freellm.FREE_MODELS["ovh"][0],
     "together": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
     "xai": "grok-2-latest",
     "vsegpt": "openai/gpt-4o-mini",

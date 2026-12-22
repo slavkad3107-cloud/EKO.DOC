@@ -83,6 +83,11 @@ def edition(ctx) -> str:
         return ED_227 if ymd >= ED_227_START else ED_825
     year = int(ctx.period.year or 0)
     q = ctx.period.quarter
+    month = period_month(ctx)
+    if year == 2026 and month is not None:
+        # По умолчанию обобщение делается в следующем месяце. Явная дата
+        # составления выше имеет приоритет, в том числе за август.
+        return ED_227 if month >= 8 else ED_825
     if year > 2026 or (year == 2026 and q in (None, 3, 4)):
         return ED_227
     return ED_825
@@ -139,7 +144,9 @@ def period_text(ctx) -> str:
     q = ctx.period.quarter
     if q:
         return f"{q} кв {year} года"
-    return f"{year} года" if year else ""
+    # год не задан — явный прочерк: пустая строка оставляла в титуле текст
+    # бланка-образца «1 кв – 4 кв 2025 года» (сквозная проверка, 19.09.2026)
+    return f"{year} года" if year else "____ года"
 
 
 def report_date_text(ctx) -> str:
@@ -455,12 +462,12 @@ def site_line(ctx) -> str:
     e = ctx.extra if isinstance(ctx.extra, dict) else {}
     if e.get("site_line"):
         return str(e["site_line"]).strip()
-    if getattr(ctx, "objects", None):
-        ob = ctx.objects[0]
-        if ob.address:
-            return f'Площадка по адресу: "{ob.address.strip()}"'
-        if ob.name:
-            return f"Площадка: {ob.name.strip()}"
+    from ecodoc.core.site_profile import document_site
+    ob, address, _ = document_site(ctx)
+    if address:
+        return f'Площадка по адресу: "{address}"'
+    if ob and ob.name:
+        return f"Площадка: {ob.name.strip()}"
     return ""
 
 
@@ -617,25 +624,27 @@ def _own_objects(ctx) -> dict[str, dict]:
     return _by_fkko(ctx, "own_transfers")
 
 
-def _row_data(w, n: int, ed: str, own: dict) -> dict:
+def _row_data(w, n: int, ed: str, own: dict, app1: tuple | None = None) -> dict:
     """Значения всех граф Прил. 1/2 для одного отхода (n — № п/п из Прил. 1:
-    в бланке Прил. 3 ссылается на A6 Прил. 1, т.е. номер отхода сквозной)."""
-    placed = _num(Decimal(str(w.placed_norm or 0)) + Decimal(str(w.placed_over or 0)), ed)
+    в бланке Прил. 3 ссылается на A6 Прил. 1, т.е. номер отхода сквозной).
+    app1 — графы 5–7 Прил. 1 (происхождение, агрегатное состояние, состав)
+    из report.app1_fields: тот же расчёт, что у рисования кодом (ПЛ-51; раньше
+    бланк брал только поля записи отхода — графы пусты у всех 10 отходов)."""
     p_st = _num(w.placed_storage, ed)
     p_bu = _num(w.placed_burial, ed)
-    if placed is not None and p_st is None and p_bu is None:
-        # модель не делит собственное размещение — типовой случай размещения
-        # у полигона: относим к захоронению
-        p_bu = placed
+    placed = _num(Decimal(str(p_st or 0)) + Decimal(str(p_bu or 0)), ed)
     o = own.get(fkko.norm(w.fkko_code) or w.fkko_code, {})
+    origin, agg, comp = app1 if app1 else (getattr(w, "origin", ""),
+                                           getattr(w, "aggregate_state", ""),
+                                           getattr(w, "composition", ""))
     return {
         "num": n,
         "name": w.name,
         "fkko_code": fkko.fmt(w.fkko_code) if w.fkko_code else "",
         "hazard_class": w.hazard_class or None,
-        "origin": getattr(w, "origin", ""),
-        "aggregate_state": getattr(w, "aggregate_state", ""),
-        "composition": getattr(w, "composition", ""),
+        "origin": origin,
+        "aggregate_state": agg,
+        "composition": comp,
         "acc_start": _num(w.accumulated_start, ed),
         "acc_start_nakopl": _num(w.accumulated_start_nakopl, ed),
         "generated": _num(w.generated, ed),
@@ -700,13 +709,18 @@ def _fill_block(ws, header: int, cols: dict, rows: list[dict],
 
 
 def fill(ctx, out_path: str | Path, sample: Path | None = None,
-         issues: list | None = None) -> Path | None:
+         issues: list | None = None, app1: list | None = None) -> Path | None:
     """Заполнить бланк журнала. None — если образца нет (рисуем кодом).
-    issues — куда складывать предупреждения о бланке (render_issues формы)."""
+    issues — куда складывать предупреждения о бланке (render_issues формы).
+    app1 — графы 5–7 Прил. 1 по каждому отходу ctx.wastes (report.app1_fields);
+    не передан — считается здесь (предупреждения о составе — в issues)."""
     from ecodoc.core import forms_registry
     sample = sample or forms_registry.sample_for(CODE)
     if sample is None or sample.suffix.lower() not in (".xlsx", ".xlsm"):
         return None
+    if app1 is None or len(app1) != len(ctx.wastes):
+        from ecodoc.reports.waste_movement.report import app1_fields
+        app1 = [app1_fields(ctx, w, issues) for w in ctx.wastes]
 
     ed = edition(ctx)
     wb = tx.open_template(sample)
@@ -746,7 +760,7 @@ def fill(ctx, out_path: str | Path, sample: Path | None = None,
         for n, w in enumerate(ctx.wastes, 1):
             if not (w.fkko_code or w.name) or not keep(w):
                 continue
-            data = _row_data(w, n, ed, own)
+            data = _row_data(w, n, ed, own, app1[n - 1])
             info: dict = {}
             key = fkko.norm(w.fkko_code) or w.fkko_code
             if kind == "transferred":

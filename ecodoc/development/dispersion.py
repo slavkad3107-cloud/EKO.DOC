@@ -18,6 +18,19 @@ import math
 from dataclasses import dataclass
 
 
+def _sig(v: float, digits: int = 4) -> str:
+    """Концентрация в тексте: digits значащих цифр, точка, без экспоненты
+    (ПЛ-226: f"{c:.4g}" давал «1.234e-05»)."""
+    from ecodoc.core import num
+    return num.sig(v, digits, comma=False)
+
+
+def _plain(v) -> str:
+    """Выброс / ПДК в тексте как задан, без экспоненты («9e-08» → «0.00000009»)."""
+    from ecodoc.core import num
+    return num.plain(v)
+
+
 @dataclass
 class PointSource:
     """Точечный источник с круглым устьем (труба)."""
@@ -58,6 +71,11 @@ def _n_coef(v: float) -> float:
 
 def calc_point(src: PointSource) -> DispersionResult:
     """cм/xм/uм по разд. 5 МРР-2017 (одиночный точечный источник)."""
+    if not all(math.isfinite(v) for v in (src.H, src.D, src.w0, src.Tg, src.Tv,
+                                           src.M, src.F, src.A, src.eta)):
+        raise ValueError(f"{src.name}: параметры источника должны быть конечными числами")
+    if src.M < 0 or not 1 <= src.F <= 3 or src.A <= 0 or src.eta <= 0:
+        raise ValueError(f"{src.name}: проверьте выброс (M ≥ 0), F (1–3), A и рельеф (> 0)")
     if src.H <= 0 or src.D <= 0 or src.w0 <= 0:
         raise ValueError(f"{src.name}: H, D и w0 должны быть > 0")
     V1 = math.pi * src.D ** 2 / 4 * src.w0
@@ -151,13 +169,14 @@ def report(sources: list[PointSource],
             lines.append(f"{s.name}: ✖ {e}")
             continue
         lines.append(f"{s.name}: H={s.H} м, D={s.D} м, w0={s.w0} м/с, "
-                     f"M={s.M} г/с ({r.regime}, V1={r.V1:.2f} м³/с)")
-        lines.append(f"   cм = {r.cm:.4g} мг/м³   xм = {r.xm:.0f} м   "
+                     f"M={_plain(s.M)} г/с ({r.regime}, V1={r.V1:.2f} м³/с)")
+        # концентрации — 4 значащие цифры без экспоненты (ПЛ-226: «1e-05»)
+        lines.append(f"   cм = {_sig(r.cm)} мг/м³   xм = {r.xm:.0f} м   "
                      f"uм = {r.um:.2f} м/с")
         if pdk and s.name in pdk and pdk[s.name] > 0:
             share = r.cm / pdk[s.name]
             mark = "✓" if share <= 1 else "✖ ПРЕВЫШЕНИЕ"
             lines.append(f"   доля ПДКм.р.: {share:.2f} {mark}")
         for x, c in axis_profile(s):
-            lines.append(f"      x={x:>6.0f} м  c={c:.4g} мг/м³")
+            lines.append(f"      x={x:>6.0f} м  c={_sig(c)} мг/м³")
     return "\n".join(lines)

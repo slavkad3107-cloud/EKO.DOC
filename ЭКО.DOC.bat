@@ -15,6 +15,8 @@ cd /d "%~dp0"
 
 if exist ".venv\Scripts\python.exe" (
     ".venv\Scripts\python.exe" -m ecodoc gui
+    rem port zanyat / oshibka zapuska - okno ne zakryvaetsya, soobshchenie vidno
+    if errorlevel 1 pause
     goto :eof
 )
 

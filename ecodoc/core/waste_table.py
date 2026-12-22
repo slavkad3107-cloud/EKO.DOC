@@ -13,11 +13,55 @@
 """
 from __future__ import annotations
 
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 from ecodoc.core.models import ReportContext
 
 TITLE = "Табличка по отходам (т / м³, по классам опасности)"
+
+# Расхождение плотности акта (т/м³ = масса / объём акта) с плотностью ООС —
+# ОДНО правило для «Проверки данных» (intake/insight: density_oos), матрицы
+# периодов (waste_periods.build: density_mismatch) и окна (берёт признак из
+# данных сервера, порог в JS не дублируется). Источник порога — точность формы
+# АКТЫ: графа «пл-ть» = масса / объём в формате «0,00» т/м³; эколог отмечает
+# любое расхождение на этой точности (акт 350 / 200 = 1,75 против 1,60 по ООС).
+DENSITY_STEP = Decimal("0.01")        # точность формы АКТЫ, 0,00 т/м³
+# уровень: доля расхождения от плотности ООС свыше этой — «проверьте массу или
+# объём»; меньше (но плотности на точности формы различаются) — «сомнение»
+DENSITY_GROSS_SHARE = Decimal("0.3")
+DENSITY_DOUBT = "doubt"               # плотность ≠ ООС — сомнение
+DENSITY_GROSS = "gross"               # свыше DENSITY_GROSS_SHARE — проверьте массу или объём
+
+
+def _dec(v) -> Decimal | None:
+    if v is None or v == "":
+        return None
+    try:
+        d = Decimal(str(v).replace(",", ".").replace(" ", "").replace(" ", ""))
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+def density_round(v) -> Decimal | None:
+    """Плотность на точности формы АКТЫ (0,01 т/м³, округление как в Excel —
+    половина вверх); None — не число."""
+    d = _dec(v)
+    return d.quantize(DENSITY_STEP, rounding=ROUND_HALF_UP) if d is not None else None
+
+
+def density_level(act_rho, oos_rho) -> str:
+    """Расхождение плотности акта с ООС: '' — нет (или сравнить нечего:
+    плотности нет / не больше нуля), DENSITY_DOUBT — плотности, округлённые до
+    DENSITY_STEP, различаются, DENSITY_GROSS — к тому же доля расхождения
+    |акт − ООС| / ООС больше DENSITY_GROSS_SHARE."""
+    a, o = _dec(act_rho), _dec(oos_rho)
+    if a is None or o is None or a <= 0 or o <= 0:
+        return ""
+    if density_round(a) == density_round(o):
+        return ""
+    return DENSITY_GROSS if abs(a - o) / o > DENSITY_GROSS_SHARE else DENSITY_DOUBT
 
 HEADS = ["Наименование отхода", "Код ФККО", "т", "м³",
          "Плотность, т/м³", "Примечание", "№"]
@@ -134,11 +178,18 @@ def build_xlsx(ctx: ReportContext, out_path: str | Path,
     bold = Font(bold=True)
     wrap = Alignment(wrap_text=True, vertical="top")
 
-    obj = ctx.objects[0] if ctx.objects else None
+    from ecodoc.core.site_profile import document_site
+    obj, address, notes = document_site(ctx)
     ws["A1"] = (ctx.organization.short_name or ctx.organization.name or "")
     ws["A1"].font = bold
-    if obj and (obj.name or obj.address):
-        ws["A2"] = f"Объект: {obj.name or ''} {obj.address or ''}".strip()
+    if obj or address:
+        name = (obj.name or "") if obj else ""
+        ws["A2"] = f"Объект: {name} {address}".strip()
+    if notes:
+        ws["A2"] = (ws["A2"].value or "") + " · Требуется проверка. " + " ".join(notes)
+        ws["A2"].alignment = wrap
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(HEADS))
+        ws.row_dimensions[2].height = 70
     ws["A3"] = source_label or "По данным учёта отходов"
 
     head_row = 4
@@ -201,5 +252,8 @@ def build_xlsx(ctx: ReportContext, out_path: str | Path,
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    # малые массы без экспоненты в формате «Общий» (ПЛ-226)
+    from ecodoc.core import num
+    num.xlsx_plain(wb)
     wb.save(out)
     return out

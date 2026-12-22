@@ -30,16 +30,28 @@ full = ["ecodoc[ocr,pdf,dev]"]
 [project.scripts]
 ecodoc = "ecodoc.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["ecodoc*"]
+[tool.setuptools]
+# Справочники в исходниках редактируются в data/. В колесе они находятся
+# внутри ecodoc, отдельно от одноимённых каталогов других приложений.
+package-dir = { "ecodoc._resources" = "data" }
+include-package-data = false
+packages = [
+    "ecodoc", "ecodoc.ai", "ecodoc.calendar", "ecodoc.core", "ecodoc.development",
+    "ecodoc.gui", "ecodoc.intake", "ecodoc.parsers", "ecodoc.render", "ecodoc.submit",
+    "ecodoc.watch", "ecodoc._resources", "ecodoc.reports", "ecodoc.reports.cadastre_spb",
+    "ecodoc.reports.declaration_nvos", "ecodoc.reports.oos4", "ecodoc.reports.pek",
+    "ecodoc.reports.tp2_air", "ecodoc.reports.tp2_waste", "ecodoc.reports.tp2_water",
+    "ecodoc.reports.waste_movement", "ecodoc.reports.waste_report_iii",
+]
 
 [tool.setuptools.package-data]
+"ecodoc" = ["data/fkko.json"]
 "ecodoc.watch" = ["sources.json"]
-"ecodoc.gui" = ["index.html"]
-
-[tool.setuptools.data-files]
-"." = ["data/rates_nvos.json", "data/coefficients.json", "data/substances.json",
-       "data/oktmo_ref.json"]
+"ecodoc.gui" = ["index.html", "source.html"]
+"ecodoc._resources" = [
+    "rates_nvos.json", "coefficients.json", "substances.json", "oktmo_ref.json",
+    "oktmo_full.json.gz", "rospr_bodies.json", "spb_districts.json",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

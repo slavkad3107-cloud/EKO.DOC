@@ -53,6 +53,11 @@ def data_row(ws: Worksheet, row: int, values: list, aligns: list[str] | None = N
 def save(wb: Workbook, out_path: Path) -> Path:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # малые массы без экспоненты (ПЛ-226, точечная правка зоны NUM волны
+    # ЗП-2): формат «Общий» показывал 0,0000009 как «9E-07» — таким числам
+    # ставится формат с нужным числом знаков, значение ячейки то же
+    from ecodoc.core import num
+    num.xlsx_plain(wb)
     wb.save(out_path)
     return out_path
 

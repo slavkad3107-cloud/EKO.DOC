@@ -22,27 +22,56 @@ extra.disposal_objects_s3) + подпись по бланку.
 коду ФККО, нумерация строк с 1 (п. 13). Код ФККО в графе В печатается в
 каноническом виде с пробелами («7 33 100 01 72 4»), как в печати ЛКПП; в XML
 (WST_CODE) — без пробелов. Точность массы — по классу опасности: I–III =
-3 знака, IV–V = 1 знак (п. 8). Баланс гр.29 (п. 13) проверяется.
+3 знака, IV–V = 1 знак (п. 8). Баланс гр.29 (п. 13) проверяется. Строка —
+вид отхода: записи одного кода ФККО сводятся в одну строку-сумму, записи-дубли
+с движением и разные классы опасности в записях кода — в черновик
+(core/waste_agg.merge_same_code — правило общее для форм с перечнем отходов).
 Графа 14 (ТКО региональному оператору) — только по получателю-регоператору;
 гр.27/28 — размещение на хранение/захоронение раздельно (placed_storage /
 placed_burial). XML — конверт «Модуля природопользователя» (DATA_PACKET_NI,
 DocType=3); XSD Модуля за 2025 не сверен — схем в открытом доступе нет.
 
 Данные — из ctx.wastes (та же модель, что и учёт движения №1028).
-Эталон формулировок — принятый отчёт ИП Миних за 2025 (печать ЛКПП).
+Эталон формулировок — принятый отчёт (печать ЛКПП).
 """
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ecodoc.core import fkko as _fkko
+from ecodoc.core import waste_agg as _wa
 from ecodoc.core.models import Issue
+from ecodoc.core.num import doc as _num_doc
 from ecodoc.core.money import D
 from ecodoc.core.registry import register
+from ecodoc.reports import _site
 from ecodoc.render import xlsx
 from ecodoc.render.xmlutil import _is_nvos_code as _is_nvos, data_packet_ni, el, write_tree
 from ecodoc.reports.base import Report
+
+#: префикс файла, который выпускается только черновиком — тот же, что у
+#: 2-ТП (воздух) / 2-ТП (водхоз) / отчёта ПЭК
+DRAFT_PREFIX = "ЧЕРНОВИК_"
+#: префикс формы, которая объекту не нужна (gui/server.NOT_REQUIRED_PREFIX);
+#: стоит первым: «НЕ_ТРЕБУЕТСЯ_ЧЕРНОВИК_<имя>»
+NOT_REQUIRED_PREFIX = "НЕ_ТРЕБУЕТСЯ_"
+#: метка записи автоподбора ОКТМО организации в extra.oktmo_auto — договор с
+#: intake.ORG_OKTMO_LABEL (ПЛ-46, зона B9); импорт приёма в форму не тянем
+ORG_OKTMO_LABEL = "организация (юридический адрес)"
+#: графа титула «Код территории по ОКТМО» (вопрос В-030): «org» — ОКТМО
+#: юридического адреса (умолчание, вариант 1), «object» — ОКТМО объекта НВОС
+#: (вариант 2); переключатель — extra.tp2_waste.title_oktmo
+TITLE_OKTMO_MODES = ("org", "object")
+
+
+def _title_oktmo_place() -> str:
+    """Где переключается код территории титула (поля в окне нет) — словами,
+    без ключа базы (ЗП-10, GEN9-3)."""
+    from ecodoc.core import places
+    return places.json_place("код территории титула 2-ТП (отходы) по объекту",
+                             '"tp2_waste": {"title_oktmo": "object"}')
 
 
 # Раздел III формы (приказ Росстата № 614): фиксированные строки 11–31.
@@ -312,6 +341,14 @@ def _prec(hazard_class) -> int:
         return 1
 
 
+def _mass_class(w):
+    """Класс, по которому печатается точность массы строки: у строки-суммы
+    записей одного кода с разными классами (merge_same_code — форма в
+    черновике) — самый опасный класс записей, чтобы масса записи I–III
+    класса не округлялась до 1 знака; иначе — класс строки."""
+    return getattr(w, "_tp2_mass_class", None) or w.hazard_class
+
+
 def _fmt_class(v, hazard_class) -> str:
     return f"{_n(v):.{_prec(hazard_class)}f}"
 
@@ -334,19 +371,103 @@ def _by_kind(w) -> D:
             + D(w.transferred_burial))
 
 
-def _placed(w) -> tuple[D, D, bool]:
-    """(на хранение — гр.27, на захоронение — гр.28, fallback).
+#: _placed: вид размещения не указан, placed_norm/over показаны захоронением
+#: на своём объекте (гр.28) — старые базы
+PLACED_LEGACY = "legacy"
+#: _placed: placed_norm/over — база платы за отход, переданный на хранение /
+#: захоронение другому лицу (масса покрыта гр.21 + гр.23), своё размещение 0
+PLACED_PAID_TRANSFER = "paid_transfer"
 
-    Обратная совместимость: в старых базах заполнены только placed_norm/over
-    (в пределах/сверх лимита — это для платы, не вид размещения); тогда всё
-    размещённое считаем захоронением, как раньше, и помечаем fallback=True,
-    чтобы validate() предупредил."""
+
+def _placed(w) -> tuple[D, D, str]:
+    """(на хранение — гр.27, на захоронение — гр.28, признак: «» — вид
+    размещения указан или размещения нет, PLACED_LEGACY, PLACED_PAID_TRANSFER).
+
+    placed_norm/over (в пределах/сверх лимита) — масса для платы, не вид
+    размещения (models.WasteFlow; плату декларация берёт только из них). Вид
+    размещения не указан (placed_storage = placed_burial = 0):
+      * масса не больше переданного на хранение и захоронение (transferred_
+        storage + transferred_burial) — завод передал отход на полигон и задал
+        плату за его размещение (штатный путь core/waste_agg; ЗП-6, OBJUI-5 /
+        F:docs-F1): своё размещение 0 (гр.27, 28 пустые), признак
+        PLACED_PAID_TRANSFER — validate() предупреждает. Раньше эта масса шла в
+        гр.28 сверх переданной, баланс уходил в минус и форма — в ЧЕРНОВИК_;
+      * иначе (старые базы) — всё размещённое считаем захоронением, как раньше,
+        признак PLACED_LEGACY — validate() предупреждает, причина черновика при
+        минусе говорит о виде размещения."""
     st, bu = D(w.placed_storage), D(w.placed_burial)
     if st == 0 and bu == 0:
         legacy = D(w.placed_norm) + D(w.placed_over)
         if legacy > 0:
-            return D(0), legacy, True
-    return st, bu, False
+            if legacy <= D(w.transferred_storage) + D(w.transferred_burial):
+                return D(0), D(0), PLACED_PAID_TRANSFER
+            return D(0), legacy, PLACED_LEGACY
+    return st, bu, ""
+
+
+#: что 2-ТП печатает при размещении без вида (PLACED_LEGACY) — для общего
+#: предупреждения core/waste_agg.placed_unknown_text
+PLACED_SHOWN_TP2 = "показано как захоронение (гр. 28)"
+
+
+def _legacy_mass(w) -> D:
+    """Масса записи, показанная захоронением на своём объекте без вида
+    размещения (_placed, PLACED_LEGACY); иначе 0 — для
+    waste_agg.placed_unknown_by_row."""
+    _st, bu, fallback = _placed(w)
+    return bu if fallback == PLACED_LEGACY else D(0)
+
+
+def _end_stock(w):
+    """Гр. 29. Остатки хранения и накопления из тех же полей, что в журнале."""
+    return D(w.accumulated_end) + D(w.accumulated_end_nakopl)
+
+
+def _balance(w) -> D:
+    """Расчётный баланс гр.29 по п. 13 Указаний: начало (хранение +
+    накопление) + образовано + поступило − обработано − утилизировано −
+    обезврежено − передано − захоронено. При размещении на хранение (гр.27)
+    масса остаётся на объекте. Поступление
+    с собственных объектов / образование после обработки в модели нет —
+    гр.6/гр.8 печатаются нулями. Разноска того же transferred по гр.15–23
+    (transferred_processing / _util / _neutral / _storage / _burial) сюда НЕ
+    входит — это не второй расход. Один расчёт для сверки с наличием на конец
+    (validate, «баланс/…») и для причины ЧЕРНОВИК_ (draft_reasons: расход
+    больше прихода; ЗП-5, Х-307)."""
+    _, bu, _ = _placed(w)
+    return (D(w.accumulated_start) + D(w.accumulated_start_nakopl)
+            + D(w.generated) + D(w.received)
+            - D(w.processed) - D(w.used) - D(w.neutralized)
+            - D(w.transferred) - bu)
+
+
+#: отрицательный расчётный баланс глубже этого (т) — расход больше прихода,
+#: форма только ЧЕРНОВИК_ (Х-307); тот же допуск, что у сверки «баланс/…»
+_NEGATIVE_BALANCE = D("-0.001")
+
+
+# Строка формы — вид отхода (код ФККО): правило общее для всех форм с перечнем
+# отходов — core/waste_agg (ЗП-9; до того жило здесь и действовало только в
+# 2-ТП). Здесь — прежние имена: синонимы общих функций и констант.
+_SUM_FIELDS = _wa.SUM_FIELDS
+_SAME_ATTRS = _wa.SAME_ATTRS
+_class_of = _wa.hazard_class_of
+_same_data = _wa.same_record_data
+_times = _wa.times_text
+same_code_draft_reasons = _wa.same_code_draft_reasons
+same_code_warnings = _wa.same_code_warnings
+
+
+def merge_same_code(wastes) -> tuple[list, list[dict]]:
+    """Записи перечня отходов → строки Раздела I 2-ТП: общее правило «строка —
+    вид отхода» core/waste_agg.merge_same_code (то же у отчёта ПЭК, справки о
+    движении отходов, кадастра, журнала учёта), размещение на своём объекте
+    строки-суммы — по каждой записи (_placed: гр.27 / гр.28; вид размещения
+    одной записи не подменяет массу «для платы» другой). Точность массы
+    строки (п. 8) — по самому опасному классу записей (_mass_class). Сведения
+    о повторах — notes общего помощника (count, summed, same, dup_sizes,
+    zero_dup_sizes, classes, class …). Перечень не меняется."""
+    return _wa.merge_same_code(wastes, placed=_placed)
 
 
 def _sort_key(w):
@@ -397,12 +518,217 @@ class TP2Waste(Report):
             return D(0)
         return max(rest, D(0))
 
+    def _merged(self) -> tuple[list, list[dict]]:
+        """Строки Раздела I и сведения о повторах кода — merge_same_code по
+        перечню: строка формы — вид отхода (код ФККО), записи одного кода
+        сводятся, баланс считается по коду (ЗП-7)."""
+        return merge_same_code(self.ctx.wastes or [])
+
     def _sorted_wastes(self):
-        return sorted(self.ctx.wastes, key=_sort_key)
+        return sorted(self._merged()[0], key=_sort_key)
+
+    def _same_code_draft_reasons(self) -> list[str]:
+        """Записи-дубли и разные классы опасности в записях одного кода ФККО
+        — причины ЧЕРНОВИК_ (merge_same_code)."""
+        return same_code_draft_reasons(self._merged()[1])
+
+    def _official(self) -> str:
+        """Должность подписанта — одна для XML (<OFFICIAL>) и подписи печатной
+        формы (ЗБ-59: печать читала director_position напрямую и у ИП давала
+        «Генеральный директор» при «Индивидуальный предприниматель» в XML).
+        По данным базы — org_guard.head_title_for: у ИП «Индивидуальный
+        предприниматель», явная должность — как задана, при умолчании карточки
+        — должность по выписке ЕГРЮЛ базы, у хозяйственного общества —
+        «Генеральный директор». По данным не определена (ГУП, учреждение, ОПФ
+        не распознана) — значение карточки, как раньше
+        (Organization.official_title: поле <OFFICIAL> в XML обязательно), с
+        предупреждением в validate()."""
+        from ecodoc.core import org_guard
+        return str(org_guard.head_title_for(self.ctx)
+                   or self.ctx.organization.official_title or "")
+
+    def _signer_fio(self) -> str:
+        """ФИО подписанта (<FIO_OFFICIAL> и подпись стр.3): director_name; у ИП
+        без руководителя — ФИО самого ИП из наименования карточки
+        (Organization.head_fio): ИП подписывает форму сам (ПЛ-222, Х-89 —
+        было: <FIO_OFFICIAL> пуст, validate молчал)."""
+        return str(self.ctx.organization.head_fio or "")
+
+    def _extra(self) -> dict:
+        return self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
+
+    def _title_mode(self) -> str:
+        """Вариант графы титула «Код территории по ОКТМО» (В-030): умолчание
+        «org»; extra.tp2_waste.title_oktmo = «object» — по объекту."""
+        cfg = self._extra().get("tp2_waste")
+        mode = str((cfg or {}).get("title_oktmo") or "").strip().lower() if isinstance(cfg, dict) else ""
+        return mode if mode in TITLE_OKTMO_MODES else "org"
+
+    def _form_objects(self) -> list:
+        """Объекты формы (ЗП-6, H-R2): на учёте НВОС (nvos.registered_objects),
+        объекты без кода — только если на учёте нет ни одного. Раньше — ctx.
+        objects: объект без кода первым давал OKATO / RPT_OKATO / ID_EO
+        стройки без кода при REG_NUMBER объекта на учёте (ОКТМО не того
+        объекта в чистовике). Объект площадки на учёте без своего адреса — с
+        адресом площадки, взятым у объекта той же площадки без кода (РНС;
+        core/applicability.report_objects): ADDR_EO — адрес площадки, а не
+        юридический адрес организации."""
+        return _site.objects(self.ctx)
+
+    def _object_oktmo(self) -> str:
+        objs = self._form_objects()
+        return str(objs[0].oktmo or "").strip() if objs else ""
+
+    def _title_oktmo(self) -> str:
+        """Код территории по ОКТМО титула (графа 4) и XML <OKATO>: вариант
+        «org» — ОКТМО организации (юридический адрес), «object» — ОКТМО
+        объекта НВОС (без подстановки кода организации)."""
+        if self._title_mode() == "object":
+            return self._object_oktmo()
+        return str(self.ctx.organization.oktmo or "").strip()
+
+    def _org_oktmo_mark(self) -> dict | None:
+        """Запись автоподбора ОКТМО организации (extra.oktmo_auto, метка
+        ORG_OKTMO_LABEL) или None."""
+        marks = self._extra().get("oktmo_auto")
+        return next((m for m in (marks if isinstance(marks, list) else [])
+                     if isinstance(m, dict) and m.get("object") == ORG_OKTMO_LABEL), None)
+
+    def _signer_draft_reasons(self) -> list[str]:
+        """У ИП нет ФИО — подписать форму некому (ПЛ-222)."""
+        o = self.ctx.organization
+        if o.is_individual and not self._signer_fio():
+            return ["индивидуальный предприниматель подписывает форму сам, а его ФИО в "
+                    "карточке организации нет (ни в наименовании, ни в поле руководителя)"]
+        return []
+
+    def _balance_draft_reasons(self) -> list[str]:
+        """Позиции с расходом больше прихода (ЗП-5, Х-307; решение по П4-25 —
+        вопрос В-070, умолчание «да, ЧЕРНОВИК_»): расчётный баланс гр.29
+        (_balance — тот же, что сверка «баланс/…» в validate) ниже −0,001 т —
+        наличие на конец вышло бы отрицательным. Так выглядит испорченная база
+        (объект Б: 8 11 111 12 49 5 — образовано 350, передано 350 и
+        «утилизировано» 350 из строки акта, записанной ИИ), и форма с ней не
+        подаётся. Баланс 0 и мелкий минус в пределах допуска — чистовик.
+
+        Подсказка после начала причины (ЗП-6, OBJUI-5 / F:GEN-3 / М5-20):
+        placed_norm/over показаны захоронением на своём объекте (_placed,
+        PLACED_LEGACY) — про вид размещения и графу передачи; ссылка на
+        «Проверку данных» и «ИИ-строку» — только когда по позиции есть
+        карточка insight.ai_act_waste_cards; иначе — какие поля движения
+        проверить. Позиция без кода ФККО названа наименованием в ёлочках.
+
+        Записи одного кода ФККО сведены в строку (merge_same_code, ЗП-7):
+        баланс — по коду (образование в одной записи и передача в другой —
+        не минус), подсказки — по любой из записей кода."""
+        out: list[str] = []
+        ai_rows = None
+        # строки и их записи — из ОДНОЙ сводки (копии строк у каждой сводки свои)
+        rows, notes = self._merged()
+        sources = {id(n["row"]): n["sources"] for n in notes}
+        for w in sorted(rows, key=_sort_key):
+            bal = _balance(w)
+            if bal < _NEGATIVE_BALANCE:
+                if ai_rows is None:
+                    ai_rows = self._ai_act_rows()
+                srcs = sources.get(id(w), [w])
+                ident = (_fkko.fmt(w.fkko_code) or str(w.fkko_code or "").strip()
+                         or f"«{str(w.name or '').strip() or 'без наименования'}»")
+                hints = []
+                if any(_placed(s)[2] == PLACED_LEGACY for s in srcs):
+                    hints.append("размещение в пределах/сверх лимита (для платы) посчитано "
+                                 "захоронением на своём объекте — укажите вид размещения или, если "
+                                 "отход передан на полигон, проверьте графу передачи")
+                if any(s is x for s in srcs for x in ai_rows):
+                    hints.append("проверьте движение отхода (масса из акта, записанная ИИ-строкой? "
+                                 "см. «Проверку данных»)")
+                if not hints:
+                    hints.append("проверьте движение отхода: образовано, поступило, передано, "
+                                 "утилизировано, размещено (вкладка ОТХОДЫ)")
+                out.append(f"по отходу {ident} расход больше прихода на {_num_doc(-bal)} т "
+                           "(наличие на конец отрицательное) — " + "; ".join(hints))
+        return out
+
+    def _ai_act_rows(self) -> list:
+        """Позиции ctx.wastes, по которым в «Проверке данных» есть карточка
+        массы движения, взятой ИИ из акта (intake.insight.ai_act_waste_cards).
+        Сбой проверки — карточек нет: ссылка на «Проверку данных» не
+        печатается (подсказка — какие поля движения проверить)."""
+        wastes = list(self.ctx.wastes or [])
+        try:
+            from ecodoc.intake import insight
+            idx = {i for i, _card in insight.ai_act_waste_cards(self.ctx)}
+        except Exception:                           # noqa: BLE001 — нет карточек — нейтральный текст
+            return []
+        return [wastes[i] for i in sorted(idx) if 0 <= i < len(wastes)]
+
+    def draft_reasons(self) -> list[str]:
+        """Почему форма выходит только как ЧЕРНОВИК_ (пусто — чистовик): у ИП
+        нет ФИО — подписать форму некому (ПЛ-222); код ФККО записан в перечне
+        несколько раз с одинаковыми данными — двойной ввод или две партии —
+        либо с разными классами опасности (merge_same_code); по отходу расход
+        больше прихода — отрицательный
+        расчётный баланс гр.29 по коду (Х-307)."""
+        return (self._signer_draft_reasons() + self._same_code_draft_reasons()
+                + self._balance_draft_reasons())
+
+    def _out_path(self, out_path: Path) -> Path:
+        """Путь файла (xlsx и xml): при draft_reasons — с префиксом ЧЕРНОВИК_
+        (как у 2-ТП (воздух)); НЕ_ТРЕБУЕТСЯ_ остаётся первым, префиксы не
+        задваиваются; вызывающий (окно, пакет, CLI) берёт возвращённый путь."""
+        out_path = self._ensure_dir(out_path)
+        name = out_path.name
+        marked = name.startswith(NOT_REQUIRED_PREFIX)
+        core = name[len(NOT_REQUIRED_PREFIX):] if marked else name
+        if self.draft_reasons() and not core.startswith(DRAFT_PREFIX):
+            core = DRAFT_PREFIX + core
+        return out_path.with_name((NOT_REQUIRED_PREFIX if marked else "") + core)
+
+    def _oktmo_issues(self) -> list[Issue]:
+        """Код территории титула (ПЛ-53, P3-21 шаг 2; В-030, умолчание —
+        вариант 1): пусто / не ОКТМО — как раньше; ОКТМО организации подобран
+        приёмом по юридическому адресу и не подтверждён — предупреждение;
+        ОКТМО организации и объекта в разных муниципальных образованиях —
+        предупреждение (какой код ставить — вопрос В-030)."""
+        out: list[Issue] = []
+        o = self.ctx.organization
+        mode = self._title_mode()
+        okt = self._title_oktmo()
+        if not okt:
+            out.append(Issue("error", "ОКТМО",
+                             "не указан ОКТМО территории (Код по ОКТМО)"
+                             + (" — выбран код по объекту ("
+                                + _title_oktmo_place() + "), а у объекта НВОС ОКТМО нет"
+                                if mode == "object" else "")))
+        elif len(okt) not in (8, 11) or not okt.isdigit():
+            out.append(Issue("warning", "ОКТМО",
+                             f"ОКТМО «{okt}» — ожидается 8 или 11 цифр; проверьте, что это "
+                             "именно ОКТМО, а не ОКАТО"))
+        org_okt = str(o.oktmo or "").strip()
+        mark = self._org_oktmo_mark()
+        if (mode == "org" and org_okt and mark and mark.get("status") == "picked"
+                and str(mark.get("oktmo") or "").strip() == org_okt):
+            out.append(Issue("warning", "ОКТМО",
+                             f"ОКТМО территории {org_okt} подобран автоматически по юридическому "
+                             "адресу — подтвердите во вкладке ОРГАНИЗАЦИЯ"))
+        obj = [str(ob.oktmo).strip() for ob in self._form_objects()
+               if str(getattr(ob, "oktmo", "") or "").strip()]
+        other = list(dict.fromkeys(c for c in obj if c[:8] != org_okt[:8]))
+        if org_okt and other:
+            if mode == "org":
+                out.append(Issue("warning", "ОКТМО",
+                                 f"код территории на титуле — по юридическому адресу ({org_okt}), "
+                                 f"объект расположен в {', '.join(other)}; сверьте с указаниями по "
+                                 "заполнению формы"))
+            else:
+                out.append(Issue("warning", "ОКТМО",
+                                 f"код территории на титуле — по объекту ({okt}), юридический адрес — "
+                                 f"в {org_okt}; сверьте с указаниями по заполнению формы"))
+        return out
 
     def validate(self) -> list[Issue]:
         from ecodoc.core.validators import inn_valid, ogrn_valid
-        issues: list[Issue] = []
+        issues: list[Issue] = _site.issues(self.ctx)
         o = self.ctx.organization
         e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
         if not o.inn:
@@ -411,6 +737,24 @@ class TP2Waste(Report):
             issues.append(Issue("error", "ИНН", f"ИНН {o.inn} не проходит проверку — опечатка"))
         if not o.okpo:
             issues.append(Issue("warning", "ОКПО", "для 2-ТП обязателен код ОКПО"))
+        # ЗБ-59: должность подписанта по данным не определена — в форму идёт
+        # значение карточки (см. _official), молча его не печатаем
+        from ecodoc.core import org_guard
+        if org_guard.head_title_gap(self.ctx):
+            issues.append(Issue(
+                "warning", "должность руководителя",
+                "должность руководителя по данным не определена (ОПФ в наименовании — не "
+                "хозяйственное общество либо не распознана, в карточке — умолчание формы): "
+                f"в графе «(должность)» и в XML (<OFFICIAL>) стоит значение карточки "
+                f"«{self._official()}» — проверьте его, укажите должность в карточке "
+                "организации или загрузите выписку ЕГРЮЛ"))
+        # ФИО подписанта в родительном падеже (приём из «в лице …»): в XML и
+        # печати — как в карточке, молча не меняется; пробел — общим правилом
+        # падежа (core/approver.head_fio, как у документов разработки)
+        from ecodoc.core import approver
+        fio_gap = approver.head_fio(self.ctx, "в форме", self._signer_fio(), card=True)[1]
+        if fio_gap:
+            issues.append(Issue("warning", "руководитель", fio_gap))
         # --- preflight под загрузку в ЛКПП РПН ---
         if not o.ogrn:
             kind = "ОГРНИП" if o.is_individual else "ОГРН"
@@ -419,59 +763,87 @@ class TP2Waste(Report):
                                 "при загрузке в ЛКПП"))
         elif not ogrn_valid(o.ogrn):
             issues.append(Issue("warning", "ОГРН", f"ОГРН {o.ogrn} не проходит проверку — сверьте"))
-        okt = (o.oktmo or "").strip()
-        if not okt:
-            issues.append(Issue("error", "ОКТМО", "не указан ОКТМО территории (Код по ОКТМО)"))
-        elif len(okt) not in (8, 11) or not okt.isdigit():
-            issues.append(Issue("warning", "ОКТМО",
-                                f"ОКТМО «{okt}» — ожидается 8 или 11 цифр; проверьте, что это "
-                                "именно ОКТМО, а не ОКАТО"))
+        issues.extend(self._oktmo_issues())
+        # ПЛ-222: ИП подписывает форму сам — нет его ФИО — пробел и черновик
+        for why in self._signer_draft_reasons():
+            issues.append(Issue(
+                "warning", "подпись",
+                f"{why} — графа «(Ф.И.О.)» и <FIO_OFFICIAL> пусты, форма выпускается только "
+                f"как {DRAFT_PREFIX}"))
+        # ЗП-7: один код ФККО в нескольких записях перечня — дубли в черновик,
+        # разные данные — одной строкой-суммой с предупреждением (правило и
+        # слова — общие для форм с перечнем отходов, core/waste_agg)
+        issues.extend(_wa.same_code_issues(self._merged()[1]))
+        # класс записи ≠ 11-я цифра кода ФККО — ручной класс не меняется молча
+        issues.extend(_wa.class_digit_issues(self.ctx.wastes))
+        # Х-307: расход больше прихода — черновик (сверка «баланс/…» ниже — как была)
+        for why in self._balance_draft_reasons():
+            issues.append(Issue("warning", "черновик",
+                                f"{why}; форма выпускается только как {DRAFT_PREFIX}"))
         if not any(_is_nvos(ob.code) for ob in self.ctx.objects):
             issues.append(Issue("warning", "объект",
                                 "нет кода объекта НВОС (напр. 41-0247-000123-П) — если объект "
                                 "на учёте, укажите код, иначе РПН отклонит «объект не стоит на учёте»"))
+        else:
+            # H-R2: объект без кода рядом с объектом на учёте — в XML не идёт
+            skipped = [ob for ob in self.ctx.objects if not _is_nvos(ob.code)]
+            if skipped:
+                from ecodoc.core.applicability import _object_label
+                issues.append(Issue("warning", "объект",
+                                    "без кода НВОС: " + ", ".join(f"«{_object_label(ob)}»" for ob in skipped)
+                                    + " — в XML (объекты НВОС, ОКТМО объекта) только объекты на "
+                                      "учёте; объект без кода — после постановки на учёт"))
         # предупреждения агрегации актов (нераспознанное назначение передачи)
         for msg in e.get("waste_agg_warnings") or []:
             issues.append(Issue("warning", "акты", str(msg)))
         eps = D("0.0005")
-        for w in self.ctx.wastes:
-            code = w.fkko_code
+        # вид размещения — по строке формы (записи одного кода сведены; дубль
+        # записи — один раз), одно предупреждение на строку с суммой масс
+        # записей без вида, словами окна (ЗП-10, RF9-3 / GEN9-2: общий
+        # помощник со справкой III категории; раньше — по каждой записи, и
+        # дубль повторял предупреждение)
+        for code, mass in _wa.placed_unknown_by_row(self.ctx.wastes or [], mass=_legacy_mass):
+            issues.append(Issue("warning", f"размещение/{code}",
+                                _wa.placed_unknown_text(mass, PLACED_SHOWN_TP2)))
+        for row, recs in _wa.records_by_row(self.ctx.wastes or []):
+            paid = [x for x in recs if _placed(x)[2] == PLACED_PAID_TRANSFER]
+            if not paid:
+                continue
+            issues.append(Issue(
+                "warning", f"размещение/{_wa.issue_code(row.fkko_code, row.name)}",
+                "масса для платы за размещение "
+                f"{_num_doc(sum((D(x.placed_norm) + D(x.placed_over) for x in paid), D(0)))} т "
+                "покрыта передачей на хранение/захоронение ("
+                f"{_num_doc(sum((D(x.transferred_storage) + D(x.transferred_burial) for x in paid), D(0)))}"
+                " т, гр.21 и 23) — на своём объекте не показана (гр.27, 28 пустые); если отход "
+                "размещён на собственном объекте — укажите, хранение это или захоронение, "
+                + _wa.PLACED_KIND_PLACE))
+        # передача и баланс — по строке формы (записи одного кода сведены, ЗП-7)
+        for w in self._merged()[0]:
+            code = _wa.issue_code(w.fkko_code, w.name)
             # передано всего = гр.14 + сумма по видам (гр.15/17/19/21/23) —
             # иначе масса «передана в никуда» и гр.29 не сойдётся (п. 13)
             rest = D(w.transferred) - _by_kind(w)
             if rest < -eps:
                 issues.append(Issue(
                     "error", f"передача/{code}",
-                    f"сумма передачи по видам {_by_kind(w)} больше «передано всего» "
-                    f"{D(w.transferred)}"))
+                    f"сумма передачи по видам {_num_doc(_by_kind(w))} больше «передано всего» "
+                    f"{_num_doc(D(w.transferred))}"))
             elif rest > eps and self._g14(w) < rest - eps:
                 issues.append(Issue(
                     "error", f"передача/{code}",
-                    f"transferred ≠ сумма по видам передачи: не указано назначение "
-                    f"передачи по акту — {rest} т не разнесено по гр.15–23 "
+                    f"«передано всего» больше суммы по видам передачи: не указано назначение "
+                    f"передачи по акту — {_num_doc(rest)} т не разнесено по гр.15–23 "
                     "(утилизация/обезвреживание/захоронение/хранение/обработка)"
                     + (" или гр.14 (региональному оператору)" if _is_tko(code) else "")))
-            st, bu, fallback = _placed(w)
-            if fallback:
-                issues.append(Issue(
-                    "warning", f"размещение/{code}",
-                    f"вид размещения не указан (placed_storage/placed_burial = 0): "
-                    f"{bu} т (placed_norm+placed_over) показано как захоронение "
-                    "(гр.28); если это хранение на собственном объекте — "
-                    "заполните placed_storage"))
-            # баланс гр.29 по п. 13 Указаний: начало + образовано + поступило −
-            # обработано − утилизировано − обезврежено − размещено − передано
-            # (поступление с собственных объектов / образование после обработки
-            # в модели нет — гр.6/гр.8 печатаются нулями)
-            bal = (D(w.accumulated_start) + D(w.accumulated_start_nakopl)
-                   + D(w.generated) + D(w.received)
-                   - D(w.processed) - D(w.used) - D(w.neutralized)
-                   - D(w.transferred) - st - bu)
-            if abs(bal - D(w.accumulated_end)) > D("0.001"):
+            # баланс гр.29 по п. 13 Указаний — _balance (один расчёт с причиной
+            # ЧЕРНОВИК_ «расход больше прихода», Х-307)
+            bal = _balance(w)
+            if abs(bal - _end_stock(w)) > D("0.001"):
                 issues.append(Issue(
                     "warning", f"баланс/{code}",
-                    f"наличие на конец {D(w.accumulated_end)} ≠ расчётный баланс "
-                    f"{bal} (гр.29 = приход − расход)"))
+                    f"наличие на конец {_num_doc(_end_stock(w))} ≠ расчётный баланс "
+                    f"{_num_doc(bal)} (гр.29 = приход − расход)"))
         if not self.ctx.period.year:
             issues.append(Issue("error", "период", "не указан отчётный год"))
         if not self.ctx.wastes:
@@ -480,15 +852,25 @@ class TP2Waste(Report):
 
     # ---------------- XML (Модуль природопользователя) ----------------
     def render_xml(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
         exp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        root = data_packet_ni(self.ctx, doc_type=3, body_fn=self._body, exp_date=exp)
+        # конверт — по объектам формы (H-R2): объект без кода рядом с объектом
+        # на учёте не даёт EMISS_OBJECT с его ОКТМО и не становится объектом
+        # RPT_OKATO / ID_EO; база целиком из объектов без кода — как раньше
+        view = copy.copy(self.ctx)
+        view.objects = self._form_objects()
+        root = data_packet_ni(view, doc_type=3, body_fn=self._body, exp_date=exp)
         write_tree(root, out_path)
         return out_path
 
     def _body(self, org, obj, exp_date):
         o = self.ctx.organization
         e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
+        # Общий конверт подставляет адрес организации во все пустые
+        # ADDR_EO. Не присваиваем его другим объектам без адреса.
+        for node, row in zip(org.findall("EMISS_OBJECT"), self._form_objects()):
+            if not row.address:
+                node.find("ADDR_EO").text = ""
         ob, eo_id = obj if obj else (None, "")
         okato = (ob.oktmo if ob else "") or o.oktmo
         rpt = el(org, "RPT_2TP_WASTE")
@@ -502,10 +884,12 @@ class TP2Waste(Report):
         el(rpt, "INN", o.inn)
         el(rpt, "KPP", o.kpp)
         el(rpt, "OKPO", o.okpo)
-        el(rpt, "OFFICIAL", o.official_title)
-        el(rpt, "FIO_OFFICIAL", o.director_name)
+        el(rpt, "OFFICIAL", self._official())
+        # ПЛ-222: у ИП без руководителя — ФИО самого ИП
+        el(rpt, "FIO_OFFICIAL", self._signer_fio())
         el(rpt, "CREATE_DATE", exp_date[:10])
-        el(rpt, "OKATO", o.oktmo)
+        # код территории титула (В-030: умолчание — юридический адрес)
+        el(rpt, "OKATO", self._title_oktmo())
         el(rpt, "RPT_OKATO", okato)
         el(rpt, "ID_EO", eo_id)
         codes = [c.strip() for c in (o.okved or "").replace(";", ",").split(",") if c.strip()]
@@ -514,12 +898,12 @@ class TP2Waste(Report):
             el(okv, "OKVED_CODE", codes[0])
         # тот же порядок, что и в печати: с I по V класс, затем по коду ФККО
         for w in self._sorted_wastes():
-            hc = w.hazard_class
+            hc = _mass_class(w)               # точность массы (п. 8)
             st, bu, _ = _placed(w)
             fact = el(rpt, "RPT_2TP_WASTE_FACT")
             el(fact, "NONE_FKKO_NAME", w.name)
             el(fact, "WST_CODE", _fkko.norm(w.fkko_code) or str(w.fkko_code))
-            el(fact, "WSTYPE", hc)
+            el(fact, "WSTYPE", w.hazard_class)
             # наличие на начало = хранение + накопление
             el(fact, "TP2_BP_ACCUM_WASTE",
                _fmt_class(D(w.accumulated_start) + D(w.accumulated_start_nakopl), hc))
@@ -535,11 +919,11 @@ class TP2Waste(Report):
             # хранение (гр.27) — раздельно, из данных, а не «0.0» константой
             el(fact, "TP2_RAZM", _fmt_class(bu, hc))
             el(fact, "TP2_RAZM_STOR", _fmt_class(st, hc))
-            el(fact, "TP2_ACCUM_WASTE", _fmt_class(w.accumulated_end, hc))
+            el(fact, "TP2_ACCUM_WASTE", _fmt_class(_end_stock(w), hc))
 
     # ---------------- Печатная форма (3 страницы) ---------------------
     def render_print(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
         wb = xlsx.new_workbook()
         self._page1(wb)
         self._page2(wb)
@@ -594,17 +978,22 @@ class TP2Waste(Report):
                 "ИНН", "ОГРН (ОГРНИП)"]
         okved1 = next((c.strip() for c in (o.okved or "").replace(";", ",").split(",")
                        if c.strip()), "")
-        vals = ["0609013", o.okpo, okved1, o.oktmo, o.inn, o.ogrn]
+        vals = ["0609013", o.okpo, okved1, self._title_oktmo(), o.inn, o.ogrn]
         for i, (h, v) in enumerate(zip(head, vals)):
             col = chr(65 + i)
             xlsx.cell(ws, f"{col}17", h, bold=True, fill=True, size=8)
             xlsx.cell(ws, f"{col}18", i + 1, italic=True, size=9)
             xlsx.cell(ws, f"{col}19", v or "")
         xlsx.heights(ws, {17: 96})
+        reasons = self.draft_reasons()
+        if reasons:                       # служебная пометка — только в черновике
+            xlsx.merge(ws, "A21:F21", "ЧЕРНОВИК — не для подачи: " + "; ".join(reasons),
+                       border=False, align="left", bold=True)
 
     def _row_values(self, w) -> list[float]:
-        """29 граф Раздела I для одного отхода (индекс 0 = графа 1)."""
-        hc = w.hazard_class
+        """29 граф Раздела I для одного отхода (индекс 0 = графа 1); точность
+        массы — по классу строки (_mass_class)."""
+        hc = _mass_class(w)
         rc = lambda v: _round_class(v, hc)  # noqa: E731
         st, bu, _ = _placed(w)
         g = [0.0] * 29
@@ -625,7 +1014,7 @@ class TP2Waste(Report):
         g[22] = rc(w.transferred_burial)       # 23 — для захоронения
         g[26] = rc(st)                         # 27 — размещение: хранение
         g[27] = rc(bu)                         # 28 — размещение: захоронение
-        g[28] = rc(w.accumulated_end)          # 29
+        g[28] = rc(_end_stock(w))              # 29
         return g
 
     # строки листа стр.2: 1 — заголовок, 2–4 — уровни шапки, 5 — номера граф,
@@ -722,8 +1111,12 @@ class TP2Waste(Report):
         self._sign_row = r
         xlsx.merge(ws, f"A{r}:C{r}", _SIGN_TITLE, border=False, align="left", size=9)
         xlsx.heights(ws, {r: 48})
-        xlsx.cell(ws, f"A{r+2}", o.director_position or "", border=False)
-        xlsx.cell(ws, f"B{r+2}", o.director_name or "", border=False)
+        # ЗБ-59: должность — та же, что в XML (<OFFICIAL>, _official()): у ИП
+        # «Индивидуальный предприниматель», а не умолчание карточки
+        # «Генеральный директор» (печать и XML расходились)
+        xlsx.cell(ws, f"A{r+2}", self._official(), border=False)
+        # ПЛ-222: та же ФИО, что в <FIO_OFFICIAL> (у ИП без руководителя — сам ИП)
+        xlsx.cell(ws, f"B{r+2}", self._signer_fio(), border=False)
         xlsx.cell(ws, f"C{r+2}", "", border=False)
         xlsx.cell(ws, f"A{r+3}", "(должность)", border=False, italic=True, size=8)
         xlsx.cell(ws, f"B{r+3}", "(Ф.И.О.)", border=False, italic=True, size=8)

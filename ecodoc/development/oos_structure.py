@@ -58,6 +58,17 @@
 """
 from __future__ import annotations
 
+import re
+from datetime import date
+
+from ecodoc.core.refdata import SANPIN_HYGIENE, SANPIN_TERRITORY
+
+# наименование критериев категорий объектов НВОС — одинаковое у ПП № 2398 и
+# ПП № 636 (официальное опубликование: publication.pravo.gov.ru, eoNumber
+# 0001202101040010 и 0001202605290064, сверено 27.11.2026)
+_CRITERIA_TITLE = ("«Об утверждении критериев отнесения объектов, оказывающих негативное "
+                   "воздействие на окружающую среду, к объектам I, II, III и IV категорий»")
+
 # ── реквизиты НПА, на которые ссылается текст (реестр одним местом) ────────
 NPA: dict[str, str] = {
     "pp87": "постановление Правительства РФ от 16.02.2008 № 87 «О составе "
@@ -74,10 +85,10 @@ NPA: dict[str, str] = {
     "zk": "Земельный кодекс РФ от 25.10.2001 № 136-ФЗ",
     "fz52": "Федеральный закон от 30.03.1999 № 52-ФЗ «О санитарно-эпидемиологическом "
             "благополучии населения»",
-    "sanpin3685": "СанПиН 1.2.3685-21 «Гигиенические нормативы и требования к "
-                  "обеспечению безопасности и (или) безвредности для человека "
-                  "факторов среды обитания»",
-    "sanpin3684": "СанПиН 2.1.3684-21 «Санитарно-эпидемиологические требования к "
+    # реквизиты СанПиН — одним местом в core/refdata (срок действия до
+    # 01.03.2027 и пробел о сверке — refdata.hygiene_norms_gap_for)
+    "sanpin3685": SANPIN_HYGIENE["full"],
+    "sanpin3684": SANPIN_TERRITORY["short"] + " «Санитарно-эпидемиологические требования к "
                   "содержанию территорий городских и сельских поселений…»",
     "sp502": "СП 502.1325800.2021 «Инженерно-экологические изыскания для "
              "строительства. Общие правила производства работ»",
@@ -90,22 +101,39 @@ NPA: dict[str, str] = {
     "pr109": "приказ Минприроды России от 18.02.2022 № 109 «Об утверждении "
              "требований к содержанию программы производственного "
              "экологического контроля…»",
-    "pr1026": "приказ Минприроды России от 08.12.2020 № 1026 «Об утверждении "
-              "порядка паспортизации и типовых форм паспортов отходов I–IV "
+    # акты, сменившиеся 01.09.2026, — без служебных скобок «(с …, взамен …)»:
+    # какой из двух печатать, выбирает act_on() по дате документа (ACT_SWITCH).
+    # Паспортизация: приказ № 286 (п. 3 — вступает в силу с 01.09.2026, п. 2 —
+    # № 1026 утратил силу; eoNumber 0001202606020047); прежний — № 1026
+    # (0001202012280018). Ключ «pr1026» — действующий акт (№ 286), как и раньше
+    "pr1026": "приказ Минприроды России от 15.05.2026 № 286 «Об утверждении "
+              "Порядка паспортизации и типовых форм паспортов отходов I–IV "
               "классов опасности»",
+    "pr1026_2020": "приказ Минприроды России от 08.12.2020 № 1026 «Об утверждении "
+                   "порядка паспортизации и типовых форм паспортов отходов I–IV "
+                   "классов опасности»",
+    # учёт отходов: приказ № 227 (п. 3 — с 01.09.2026, п. 2 — № 1028 утратил
+    # силу; eoNumber 0001202605300010); прежний — № 1028 (0001202012240063)
     "pr1028": "приказ Минприроды России от 08.12.2020 № 1028 «Об утверждении "
               "Порядка учёта в области обращения с отходами»",
+    "pr227": "приказ Минприроды России от 16.04.2026 № 227 «Об утверждении Порядка "
+             "учёта в области обращения с отходами производства и потребления»",
     "pr158": "приказ Минприроды России от 31.03.2025 № 158 «Об утверждении "
              "Критериев отнесения отходов к I–V классам опасности…»",
     "fkko": "Федеральный классификационный каталог отходов (приказ "
             "Росприроднадзора от 22.05.2017 № 242, ред. 2026 г.)",
-    "pp2398": "постановление Правительства РФ от 31.12.2020 № 2398 «Об "
-              "утверждении критериев отнесения объектов, оказывающих негативное "
-              "воздействие на окружающую среду, к объектам I, II, III и IV "
-              "категорий»",
-    "rates2026": "распоряжение Правительства РФ от 01.09.2025 № 2409-р «О "
-                 "ставках платы за негативное воздействие на окружающую среду "
-                 "в 2026–2030 годах» (ред. от 26.12.2025)",
+    # критерии категорий: ПП № 2398 — до 01.09.2026, ПП № 636 — с 01.09.2026
+    # (дата — nvos_application.criteria_npa, одно правило с заявкой НВОС)
+    "pp2398": "постановление Правительства РФ от 31.12.2020 № 2398 " + _CRITERIA_TITLE,
+    "pp636": "постановление Правительства РФ от 29.05.2026 № 636 " + _CRITERIA_TITLE,
+    # у распоряжения нет наименования (портал: name пусто) — без кавычек, по
+    # образцу rates2025. Здесь — место пункта в REFERENCES и запасной текст;
+    # реквизиты и редакция на дату документа — rates_act_on(day) из
+    # справочника ставок программы (data/rates_nvos.json _source_2026: act — «…
+    # в ред. распоряжений … от 26.12.2025 № 4110-р, от 13.10.2026 № 2887-р»,
+    # latest_known_act.date), не литералом (М8-29, docs-3)
+    "rates2026": "распоряжение Правительства РФ от 01.09.2025 № 2409-р (ставки платы за "
+                 "негативное воздействие на окружающую среду в 2026–2030 годах)",
     "rates2025": "распоряжение Правительства РФ от 10.07.2025 № 1852-р (ставки "
                  "платы на 2025 год) с коэффициентом 1,045 (ПП РФ № 1034)",
     "sp51": "СП 51.13330.2011 «Защита от шума»",
@@ -426,13 +454,13 @@ REFERENCES: list[str] = [
     NPA["fz52"] + ".",
     NPA["pp87"] + ".",
     NPA["pp145"] + ".",
-    NPA["pp2398"] + ".",
+    NPA["pp636"] + ".",
     NPA["pr158"] + ".",
     NPA["fkko"] + ".",
     NPA["pr871"] + ".",
     NPA["pr109"] + ".",
     NPA["pr1026"] + ".",
-    NPA["pr1028"] + ".",
+    NPA["pr227"] + ".",
     NPA["mrr2017"] + ".",
     NPA["sanpin3685"] + ".",
     NPA["sanpin3684"] + ".",
@@ -448,6 +476,281 @@ REFERENCES: list[str] = [
     NPA["gost59070"] + ".",
     NPA["pp800"] + ".",
 ]
+
+
+# ── акты, сменившиеся с даты: (ключ прежнего, ключ действующего, дата смены) ─
+# REFERENCES и текст тома называют действующие акты; документ, датированный
+# раньше даты смены, — прежние (act_on, references_on). Критерии категорий —
+# по nvos_application.criteria_npa (одно правило с заявкой о постановке на учёт)
+ACT_SWITCH: dict[str, tuple[str, str, date]] = {
+    "criteria": ("pp2398", "pp636", date(2026, 9, 1)),
+    "passport": ("pr1026_2020", "pr1026", date(2026, 9, 1)),
+    "accounting": ("pr1028", "pr227", date(2026, 9, 1)),
+}
+
+
+def _today() -> date:
+    from ecodoc.core import refdata
+    return refdata.today()
+
+
+def act_on(kind: str, day: date | None = None) -> str:
+    """Реквизиты акта вида kind («criteria», «passport», «accounting»),
+    действовавшего на дату документа day (None — сегодня, refdata.today):
+    до даты смены — прежний акт, с неё — действующий; без служебной скобки
+    «(с …, взамен …)»."""
+    old, new, switch = ACT_SWITCH[kind]
+    day = day or _today()
+    if kind == "criteria":
+        from ecodoc.development.nvos_application import CRITERIA_NEW, criteria_npa
+        use_new = criteria_npa(day) == CRITERIA_NEW
+    else:
+        use_new = day >= switch
+    return NPA[new if use_new else old]
+
+
+def references_on(day: date | None = None, rates_acts: list[str] | None = None) -> list[str]:
+    """«Список литературы» на дату документа day (None — сегодня): REFERENCES,
+    в котором акты, сменившиеся с даты (ACT_SWITCH), — те, что действовали
+    на day; пункт об акте о ставках — rates_acts (акты схемы ставок года
+    тома, oos._rate_acts), без них — распоряжение № 2409-р в редакции на day
+    (rates_act_on). Акт, принятый позже day, не печатается (прежнего акта в
+    реестре нет — его не выдумываем; что снято — references_dropped), а
+    редакция позже day («ред. от …», «ред. 2026 г.») снимается — остаётся
+    акт без неё (DOCS7-6: том, датированный 15.03.2024, называл приказ №
+    158 от 31.03.2025 и ПП № 87 «ред. от 21.10.2025»)."""
+    return _references_split(day, rates_acts)[0]
+
+
+def references_dropped(day: date | None = None) -> list[str]:
+    """Пункты REFERENCES, не напечатанные на дату документа day: акт принят
+    позже day (references_on) — для справки черновика тома."""
+    return _references_split(day, None)[1]
+
+
+def references_late(day: date | None = None, rates_acts: list[str] | None = None) -> list[str]:
+    """Акты о ставках (пункт схемы ставок, rates_acts — как у references_on),
+    принятые позже даты документа day: в списке литературы они остаются —
+    по ним посчитана плата, — но это не молча (М9-63: том от 01.06.2025 за
+    2025 год называл № 1852-р и ПП № 1034 от 10.07.2025 без пробела и
+    справки); для пробела gaps() и пометки черновика тома."""
+    return _references_split(day, rates_acts)[2]
+
+
+def _references_split(day: date | None, rates_acts: list[str] | None
+                      ) -> tuple[list[str], list[str], list[str]]:
+    """(напечатать, снято — принято позже day, акты о ставках позже day —
+    напечатаны, по ним плата)."""
+    day = day or _today()
+    swap = {}
+    for kind, (old, new, _switch) in ACT_SWITCH.items():
+        act = act_on(kind, day)
+        if act != NPA[new]:
+            swap[NPA[new] + "."] = act + "."
+    slot = NPA["rates2026"] + "."
+    rates = [a.rstrip(".") + "." for a in (rates_acts if rates_acts is not None
+                                           else [rates_act_on(day)])]
+    out: list[str] = []
+    dropped: list[str] = []
+    late: list[str] = []
+    for r in REFERENCES:
+        if r == slot:
+            out += rates
+            # акт схемы ставок позже даты тома — остаётся (по нему плата), но
+            # отдельным списком: пробел и справка черновика (М9-63)
+            late += [a for a in rates if (m := _RX_DATE.search(a)) and _ymd(m) > day]
+            continue
+        r = swap.get(r, r)
+        m = _RX_DATE.search(r)
+        if m and _ymd(m) > day:
+            dropped.append(r)
+            continue
+        out.append(_strip_late_edition(r, day))
+    return out, dropped, late
+
+
+# «от ДД.ММ.ГГГГ» — дата акта в пункте реестра; «(ред. от ДД.ММ.ГГГГ)» и
+# «, ред. ГГГГ г.» — редакция
+_RX_DATE = re.compile(r"от (\d{2})\.(\d{2})\.(\d{4})")
+_RX_EDITION = re.compile(r"\s*\(ред\. от (\d{2})\.(\d{2})\.(\d{4})\)")
+_RX_EDITION_YEAR = re.compile(r",\s*ред\. (\d{4}) г\.")
+
+
+def _ymd(m: re.Match) -> date:
+    return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+
+
+def _strip_late_edition(item: str, day: date) -> str:
+    """Редакция позже даты документа снимается: «… «…» (ред. от
+    21.10.2025), п. 25» на 15.03.2024 → «… «…», п. 25»; «…, ред. 2026 г.)» в
+    2025 году → «…)». Редакции на day в реестре нет — без неё, не выдумываем."""
+    item = _RX_EDITION.sub(lambda m: "" if _ymd(m) > day else m.group(0), item)
+    return _RX_EDITION_YEAR.sub(lambda m: "" if int(m.group(1)) > day.year else m.group(0), item)
+
+
+# ── акты о ставках платы: реквизиты и редакция — из справочника ставок ────
+def npa_item(title: str) -> str:
+    """Реквизиты акта в виде пунктов реестра NPA: вид акта со строчной буквы,
+    «Правительства Российской Федерации» → «Правительства РФ», без точки в
+    конце (М7-46: пункт 2025 года из справочника ставок печатался
+    «Распоряжение Правительства Российской Федерации …» среди «постановление
+    Правительства РФ …»)."""
+    s = re.sub(r"\s+", " ", str(title or "")).strip().rstrip(".")
+    s = s.replace("Правительства Российской Федерации", "Правительства РФ")
+    for kind in ("Распоряжение ", "Постановление ", "Приказ "):
+        if s.startswith(kind):
+            s = kind.lower() + s[len(kind):]
+    return s
+
+
+def _rates_source(key: str) -> dict:
+    try:
+        from ecodoc.core.refdata import rates_nvos
+        src = (rates_nvos() or {}).get(key)
+    except Exception:  # noqa: BLE001 — нет справочника: запасной текст реестра
+        src = None
+    return src if isinstance(src, dict) else {}
+
+
+def _iso(value) -> date | None:
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(value or "").strip())
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+    except ValueError:
+        return None
+
+
+def rates_editions() -> list[date]:
+    """Даты редакций распоряжения о ставках 2026–2030 годов (по
+    возрастанию) — из справочника ставок программы: _source_2026.act («… (в
+    ред. распоряжений … от 26.12.2025 № 4110-р, от 13.10.2026 № 2887-р)») и
+    _source_2026.latest_known_act.date (последняя известная, ею же пользуется
+    declaration_nvos.calc._act_2409)."""
+    src = _rates_source("_source_2026")
+    act = str(src.get("act") or "")
+    i = act.find("в ред.")
+    out = {_ymd(m) for m in _RX_DATE.finditer(act[i:])} if i >= 0 else set()
+    known = src.get("latest_known_act")
+    d = _iso(known.get("date")) if isinstance(known, dict) else None
+    if d:
+        out.add(d)
+    return sorted(out)
+
+
+def rates_editions_info() -> list[dict]:
+    """Редакции распоряжения о ставках 2026–2030 годов (по дате вступления в
+    силу): [{'signed': дата изменяющего акта — так редакцию называют («ред.
+    от …»), 'number': «4110-р», 'in_force': дата вступления в силу,
+    'sections': разделы ставок, введённые редакцией («IV», …)}]. Дата
+    вступления в силу и введённые разделы — из справочника ставок
+    (_source_2026.source_<номер>r.in_force_from / new_sections: № 4110-р —
+    01.01.2026, № 2887-р — 24.10.2026, по официальной публикации
+    publication.pravo.gov.ru, ссылки — там же); в справочнике её нет — дата
+    акта (как раньше; срок не выдумываем)."""
+    src = _rates_source("_source_2026")
+    act = re.sub(r"\s+", " ", str(src.get("act") or ""))
+    i = act.find("в ред.")
+    numbers = {}
+    for m in re.finditer(r"от (\d{2})\.(\d{2})\.(\d{4}) № ([^\s,;()]+)", act[i:] if i >= 0 else ""):
+        numbers[_ymd(m)] = m.group(4)
+    known = src.get("latest_known_act")
+    if isinstance(known, dict):
+        km = re.search(r"№ ([^\s,;()]+)", str(known.get("act") or ""))
+        kd = _iso(known.get("date"))
+        if kd and km:
+            numbers.setdefault(kd, km.group(1))
+    out = []
+    for signed in rates_editions():
+        number = numbers.get(signed, "")
+        key = "source_" + re.sub(r"[^0-9a-zа-я]", "", number.lower()).replace("р", "r")
+        info = src.get(key) if number and isinstance(src.get(key), dict) else {}
+        start = _iso(str(info.get("in_force_from") or "")[:10]) or signed
+        sections = [str(s).strip() for s in (info.get("new_sections") or []) if str(s).strip()]
+        out.append({"signed": signed, "number": number, "in_force": start, "sections": sections})
+    return sorted(out, key=lambda e: (e["in_force"], e["signed"]))
+
+
+# разделы ставок, которые называет схема ставок плательщика (calc.rate_tables:
+# КФХ — разделы IV / V, организация водоотведения — VI / VII)
+_PAYER_SECTIONS = {"kfh": ("IV", "V"), "vodootvedenie": ("VI", "VII")}
+_RX_SECTION = re.compile(r"раздел ([IVX]+)\b")
+
+
+def rates_edition_on(day: date | None = None, payer: str = "",
+                     sections: list[str] | None = None) -> dict:
+    """Редакция распоряжения о ставках для тома с датой day: {'edition':
+    запись rates_editions_info() | None (первоначальная), 'late': bool —
+    дата тома раньше вступления в силу редакции, по которой рассчитана
+    плата}. Редакция — последняя, вступившая в силу не позже day (М9-62:
+    раньше — по дате подписания: том от 20.10.2026 называл «ред. от
+    13.10.2026», хотя № 2887-р действует с 24.10.2026). Схема ставок
+    называет раздел, введённый более поздней редакцией (sections — «раздел
+    IV …» / «IV»; без них — по признаку плательщика payer), — названа та
+    редакция, что ввела раздел (по ней посчитана плата), и 'late' = True:
+    раньше том КФХ от 02.03.2026 писал «ред. от 26.12.2025), раздел IV», хотя
+    раздел IV введён № 2887-р."""
+    day = day or _today()
+    eds = rates_editions_info()
+    on = [e for e in eds if e["in_force"] <= day]
+    chosen = on[-1] if on else None
+    want = set()
+    for s in (sections if sections is not None else _PAYER_SECTIONS.get(str(payer or ""), ())):
+        m = _RX_SECTION.search(str(s))
+        want.add(m.group(1) if m else str(s).strip())
+    late = False
+    for e in eds:
+        if want & set(e["sections"]) and (chosen is None or e["in_force"] > chosen["in_force"]):
+            chosen, late = e, True
+    return {"edition": chosen, "late": late}
+
+
+def rates_act_on(day: date | None = None, payer: str = "",
+                 sections: list[str] | None = None) -> str:
+    """Распоряжение о ставках платы 2026–2030 годов в редакции, действовавшей
+    на дату документа day (None — сегодня, refdata.today), — для абзаца о
+    плате и списка литературы тома (docs-3, М8-29: раньше «ред. от
+    13.10.2026» литералом и в томе, датированном раньше этой редакции).
+    Реквизиты акта и его описание — из справочника ставок
+    (_source_2026.act / title), редакция — rates_edition_on(day, payer,
+    sections): вступившая в силу не позже day, а если схема ставок называет
+    раздел более поздней редакции — та, что его ввела; ни одной — без «ред.»
+    (первоначальная). Справочника нет — NPA['rates2026'] (без редакции)."""
+    src = _rates_source("_source_2026")
+    act = re.sub(r"\s+", " ", str(src.get("act") or "")).strip()
+    m = re.search(r"от (\d{2})\.(\d{2})\.(\d{4}) (№ [^\s,;()]+)", act)
+    if not m:
+        return NPA["rates2026"]
+    base = f"{npa_item(act[:m.start()])} от {m.group(1)}.{m.group(2)}.{m.group(3)} {m.group(4)}"
+    title = re.sub(r"\s+", " ", str(src.get("title") or "")).strip()
+    what = re.sub(r"(\d{4})\s*-\s*(\d{4})", r"\1–\2", title[:1].lower() + title[1:])
+    if not what:
+        fb = re.search(r"\(([^()]*)\)$", NPA["rates2026"])
+        what = fb.group(1) if fb else ""
+    ed = rates_edition_on(day, payer, sections)["edition"]
+    inner = "; ".join(x for x in (what, f"ред. от {ed['signed']:%d.%m.%Y}" if ed else "") if x)
+    return base + (f" ({inner})" if inner else "")
+
+
+def rates2025_act() -> str:
+    """Распоряжение о ставках платы на 2025 год — из справочника ставок
+    (_source_2025.act: title / number / date / applies_from) в виде пунктов
+    реестра (npa_item: «распоряжение Правительства РФ от 10.07.2025 №
+    1852-р (ставки платы на 2025 год)»), один сборщик для абзаца о плате и
+    списка литературы (М7-46); справочника нет — NPA['rates2025'] без
+    коэффициента."""
+    fallback = NPA["rates2025"].split(" с коэффициентом")[0]
+    act = _rates_source("_source_2025").get("act")
+    if not isinstance(act, dict):
+        return fallback
+    title = npa_item(act.get("title"))
+    d, number = _iso(act.get("date")), str(act.get("number") or "").strip()
+    kind = re.match(r"(распоряжение|постановление)\s+Правительства РФ", title)
+    if not (kind and d and number):
+        return fallback if not title else title
+    applies = _iso(act.get("applies_from"))
+    year = applies.year if applies else d.year
+    return (f"{kind.group(0)} от {d:%d.%m.%Y} № {number.lstrip('№ ').strip()} "
+            f"(ставки платы на {year} год)")
 
 
 def section_titles() -> list[str]:

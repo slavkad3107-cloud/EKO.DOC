@@ -4,7 +4,7 @@
 
 Откуда что взято:
   * ORIGIN_EXACT — дословно из принятых паспортов пользователя
-    (OneDrive\\Формы\\Разработка\\ПОО, ООО «ТЕХНОСТРОЙ», 2025): строка
+    (OneDrive\\Формы\\Разработка\\ПОО, организация А, 2025): строка
     «Происхождение отходов…» каждого паспорта;
   * ORIGIN_BY_FKKO_PREFIX — типовые формулировки по блокам/группам ФККО
     (структура кода — приказ Росприроднадзора от 22.05.2017 № 242): первые
@@ -26,7 +26,7 @@ from ecodoc.core.waste_agg import norm_fkko
 
 # ──────────────────────────── происхождение ────────────────────────────
 
-# дословно из принятых паспортов ООО «ТЕХНОСТРОЙ» (Формы/Разработка/ПОО)
+# дословно из принятых паспортов организации А (Формы/Разработка/ПОО)
 ORIGIN_EXACT: dict[str, str] = {
     # «1 П.о.о. осадки мойка__Паркинг.pdf»
     "72310101394": "Очистка нефтесодержащих сточных вод на локальных очистных "
@@ -41,6 +41,12 @@ ORIGIN_EXACT: dict[str, str] = {
     # «П.о.о_банки ЛКМ.pdf»
     "43811102514": "Использование по назначению с утратой потребительских "
                    "свойств в связи с загрязнением",
+    # паспорта организации Б (объект А, сентябрь 2026, СР-ПАСП № 10 /
+    # СР-СОСТ D9): четыре стройотхода — одна формулировка
+    "89000001724": "Строительные, ремонтные работы",   # мусор строительный
+    "82710001514": "Строительные, ремонтные работы",   # линолеум
+    "82917111714": "Строительные, ремонтные работы",   # кровельные/изоляционные
+    "82491111204": "Строительные, ремонтные работы",   # штукатурка затвердевшая
 }
 
 # Типовые формулировки по началу кода ФККО (без пробелов). Подбирается самый
@@ -297,12 +303,33 @@ def origin_for(fkko, name: str = "") -> str:
     code = norm_fkko(fkko or "")
     if code in ORIGIN_EXACT:
         return ORIGIN_EXACT[code]
+    return prefix_origin(code, name)
+
+
+def prefix_origin(fkko, name: str = "") -> str:
+    """Типовая формулировка по префиксу ФККО / наименованию (без эталонов
+    ORIGIN_EXACT) — то, что программа печатала до появления точного эталона."""
+    code = norm_fkko(fkko or "")
     if code:
         for n in range(len(code), 0, -1):
             text = ORIGIN_BY_FKKO_PREFIX.get(code[:n])
             if text:
                 return _fill_name(text, name)
     return origin_by_name(name)
+
+
+def is_program_origin(text, fkko, name: str = "") -> bool:
+    """Строка происхождения — типовая формулировка самой программы (кэш
+    прежней генерации в waste_details), а не ручной ввод: совпадает с
+    prefix_origin по коду/имени либо с одной из формулировок справочника."""
+    t = re.sub(r"\s+", " ", str(text or "")).strip().lower()
+    if not t:
+        return False
+    if t == prefix_origin(fkko, name).strip().lower():
+        return True
+    known = {v.replace("{name} — ", "").replace(" ({name})", "").strip().lower()
+             for v in ORIGIN_BY_FKKO_PREFIX.values()}
+    return t in known
 
 
 def _fill_name(text: str, name: str) -> str:
@@ -340,25 +367,94 @@ def origin_by_name(name: str) -> str:
 _OBJ_CODE = re.compile(r"^\d{2}-\d{4}-\d{6}-[А-ЯA-Z]$")
 
 
+def is_construction_site(o) -> bool:
+    """Объект — стройплощадка по явным реквизитам РНС: номер разрешения на
+    строительство или статус «подлежит постановке на учёт». Кадастровый
+    номер сам по себе стройкой не считается (завод тоже стоит на участке)."""
+    if o is None:
+        return False
+    permit = str(getattr(o, "permit_number", "") or "").strip()
+    status = str(getattr(o, "status", "") or "").lower()
+    return bool(permit) or "подлежит постановке" in status
+
+
+def _has_number(s) -> bool:
+    return bool(re.search(r"\d", str(s or "")))
+
+
+def construction_site_address(o, manual: str = "") -> str:
+    """Адрес стройплощадки как в паспортах эколога (СР-ПАСП № 7, СР-СОСТ D16):
+    «строительная площадка «<наименование объекта>», <адрес из РНС с
+    земельным участком>, кадастровый номер <…>». Ручной адрес с номером
+    дома/участка (manual) главнее адреса объекта, но кадастровый номер к нему
+    дописывается; ручной адрес без номера (объект А: «…набережная
+    (строительная площадка)») дополняется адресом объекта,
+    а не заменяет его. Пусто — если у объекта нет адреса, а ручного нет."""
+    name = str(getattr(o, "name", "") or getattr(o, "oks_name", "") or "").strip()
+    addr = str(getattr(o, "address", "") or "").strip()
+    cad = str(getattr(o, "cadastral", "") or "").strip()
+    manual = str(manual or "").strip()
+    if manual and _has_number(manual):
+        base = manual
+        head = ""
+    else:
+        base = addr or manual
+        head = f"строительная площадка «{name}»" if name and addr else ""
+    if not base:
+        return ""
+    parts = [p for p in (head, base) if p]
+    if cad and cad not in base:
+        parts.append(f"кадастровый номер {cad}")
+    return ", ".join(parts)
+
+
+def _site_object(ctx):
+    """Объект площадки — core.site_profile.site_object (одно правило на все
+    документы, ПЛ-69): объект с кодом НВОС (первый со своим адресом, иначе
+    первый) → стройплощадка без кода с адресом и РНС → любой объект с
+    адресом; None — нет. Прежнее правило (e5ba85b) — «с кодом НВОС И
+    адресом, иначе любой с адресом»: объект с кодом без адреса теперь тоже
+    объект площадки, а адрес площадки тогда берётся у стройплощадки без кода
+    (site_profile.address_donor) — тот же, что раньше, но с пробелом."""
+    from ecodoc.core.site_profile import site_object
+    return site_object(ctx)
+
+
 def site_address_for(ctx) -> str:
-    """Адрес места образования отходов: extra.site_address (если это адрес, а
-    не имя площадки) → адрес объекта НВОС формата NN-NNNN-NNNNNN-Б → адрес
-    любого объекта → адрес организации. Пусто — если нигде нет."""
-    extra = ctx.extra if isinstance(getattr(ctx, "extra", None), dict) else {}
-    site = str(extra.get("site_address") or "").strip()
-    if _looks_like_address(site):
-        return site
-    objs = list(getattr(ctx, "objects", None) or [])
-    for o in objs:
-        if _OBJ_CODE.match(str(getattr(o, "code", "") or "").strip().upper()) \
-                and _looks_like_address(getattr(o, "address", "")):
-            return str(o.address).strip()
-    for o in objs:
-        if _looks_like_address(getattr(o, "address", "")):
-            return str(o.address).strip()
-    org = getattr(ctx, "organization", None)
-    addr = str(getattr(org, "address", "") or "").strip()
-    return addr if _looks_like_address(addr) else ""
+    """Адрес места образования отходов (паспорта, справки о составе) — тонкая
+    обёртка над core.site_profile (ПЛ-69, волна ЗП-2): address_line(
+    site_profile(ctx), style="passport").
+
+    Порядок (умолчание site_profile.ADDRESS_ORDER = "manual"): extra.site_address
+    (если это адрес, а не имя площадки) → адрес объекта площадки (объект с
+    кодом НВОС → стройплощадка без кода → любой с адресом); у объекта с
+    кодом нет адреса — адрес однозначно связанной стройплощадки без кода
+    (РНС, предупреждение «адрес взят у объекта …») →
+    юридический адрес организации (подстановка: site_profile даёт пробел).
+    Пусто — если нигде нет.
+
+    Отличия от кода e5ba85b (пробник равенства зоны SP, прогресс
+    ВОЛНА_ZP2_SP): на 30 снимках объектов проверки — ни одного; на синтетике — только
+    там, где выбор объекта меняет само правило ПЛ-69: код НВОС из 5/7 цифр
+    или с латинской буквой — теперь объект НВОС (core.nvos.is_valid, как в
+    остальной выдаче), стройплощадка без кода главнее «любого объекта с
+    адресом». Адрес, найденный прежним правилом, не пропадает и юридическим
+    адресом не подменяется.
+
+    Для стройплощадки (объект с РНС / «подлежит постановке на учёт») адрес
+    собирается construction_site_address: «строительная площадка «<имя>»,
+    <адрес с участком>, кадастровый номер …»; ручной адрес без номера
+    участка/дома дополняется адресом объекта, а не заменяет его."""
+    from ecodoc.core.site_profile import address_line, site_profile
+    return address_line(site_profile(ctx), style="passport")
+
+
+def site_address_source(ctx) -> str:
+    """Откуда взят адрес площадки (core.site_profile, поле address_source):
+    «site» (задан вручную), «object» (объект НВОС), «org» (юр. адрес
+    организации — подстановка), «» (нет)."""
+    from ecodoc.core.site_profile import site_profile
+    return site_profile(ctx)["address_source"]
 
 
 def _looks_like_address(s) -> bool:
@@ -369,8 +465,12 @@ def _looks_like_address(s) -> bool:
         return False
     if re.search(r"\d", s):
         return True
-    return bool(re.search(r"\b(ул\.?|улица|пр-?кт|проспект|пер\.?|шоссе|"
-                          r"область|обл\.|район|г\.|город|пос\.|посел|д\.|дом)\b",
+    # объект А: «<город>, <имя> набережная (строительная площадка)» без
+    # номера дома отвергался → в паспортах шёл юр. адрес
+    return bool(re.search(r"\b(ул\.?|улица|пр-?кт|проспект|пер\.?|шоссе|наб\.?|набережная|"
+                          r"пл\.?|площадь|бульвар|б-р|проезд|аллея|линия|участок|тер\.?|"
+                          r"область|обл\.|район|г\.|город|пос\.|посел|д\.|дом|"
+                          r"санкт-петербург|москва|севастополь)\b",
                           s, re.I))
 
 
@@ -388,7 +488,9 @@ def parse_value(v) -> float | None:
     if s.startswith("<") or s.startswith("менее"):
         return 0.0
     s = s.replace(",", ".")
-    m = re.match(r"^[-+]?\d+(\.\d+)?", s)
+    # с экспонентой (ПЛ-226, правка зоны NUM): «9E-7» читалось как 9 —
+    # 9 % вместо 0,0000009 % (число из базы, записанное str(Decimal))
+    m = re.match(r"^[-+]?\d+(\.\d+)?(?:[eE][-+]?\d{1,3}(?![\d.]))?", s)
     if not m:
         return None
     try:
@@ -397,24 +499,126 @@ def parse_value(v) -> float | None:
         return None
 
 
+# единица массовой доли, при которой число в value — то же содержание, что
+# percent: «%» (с припиской: «мас. %», «% масс.»), «доли», «доли ед.»,
+# «массовая доля»; пустая единица проверяется отдельно
+_MASS_SHARE_UNIT_RX = re.compile(r"%|^(?:массов\w*\s+дол\w*|дол[яи](?:\s*ед\.?(?:иницы)?)?|д\.\s*ед\.?)$")
+# доли единицы по основе слова (волна ЗП-10, T9-4): после нормализации
+# (нижний регистр, без пробелов, точек и запятых) — «дол…» с приставкой
+# массовой доли или без неё («доли ед.» → «долиед», «дол. ед.» → «долед»,
+# «в долях единицы» → «вдоляхединицы», «мас. доля» → «масдоля», «массовая
+# доля, доли ед.» → «массоваядолядолиед»), «д.ед.» → «дед», «д.е.» → «де».
+# Кратность («доли ПДК/ОБУВ/ОДК», is_ratio_unit) и строки со «%» сюда не
+# входят; голое «ед.» — не доли (единицы чего угодно: «ед. pH», счёт), его
+# по-прежнему узнаёт только detect_unit.
+# Скобки снимаются так же («доли (ед.)» → «долиед»), «ед. доли» → «еддоли».
+_UNIT_FRACTION_RX = re.compile(r"(?:в|ед[а-я]*)?(?:мас[а-я]*?)?дол[а-я]*|д(?:е|ед[а-я]*)")
+
+
+def is_unit_fraction(unit) -> bool:
+    """Единица — доли единицы (массовая доля в долях, число × 100 = %): «доли»,
+    «доля», «доли ед.», «доли ед», «дол. ед.», «в долях единицы», «д.ед.»,
+    «д.е.», «мас. доля», «массовая доля». «%» («мас. доля, %»), мг/кг, г/кг и
+    кратность ПДК/ОБУВ/ОДК («доли ПДК», is_ratio_unit) — нет."""
+    raw = str(unit or "").lower().replace("ё", "е")
+    if not raw.strip() or "%" in raw or "/" in raw or is_ratio_unit(raw) \
+            or re.search(r"обув|пдк|одк", raw):
+        return False
+    n = re.sub(r"[\s.,()]+", "", raw)
+    return bool(_UNIT_FRACTION_RX.fullmatch(n))
+
+
+def comp_number(c: dict):
+    """Число содержания компонента (общий помощник, волна ЗП-10): поле
+    percent, при пустом percent — value, если единица — массовая доля (то же
+    правило, что _comp_number; для графы «Состав» инвентаризации и паспорта)."""
+    return _comp_number(c)
+
+
+def _comp_number(c: dict):
+    """Число содержания компонента для normalize_components / detect_unit:
+    поле percent; при пустом percent (None или пустая строка) — поле value,
+    если единица компонента — массовая доля (%, пусто, «доли», «массовая
+    доля»): {percent: '', value: '95', unit: '%'} — 95, а не «без
+    содержания». При другой единице (мг/кг, г/кг…) — прежнее правило
+    (percent, а без ключа percent — value)."""
+    if not isinstance(c, dict):
+        return None
+    p = c.get("percent", c.get("value"))
+    if p is None or (isinstance(p, str) and not p.strip()):
+        unit = re.sub(r"\s+", " ", str(c.get("unit") or "").lower().replace("ё", "е")).strip()
+        if not unit or _MASS_SHARE_UNIT_RX.search(unit) or is_unit_fraction(unit):
+            v = c.get("value")
+            if v is not None and not (isinstance(v, str) and not v.strip()):
+                return v
+    return p
+
+
+# доли единицы — только при величинах долей (ревью ЗП-10, T9-4): каждая
+# величина строк с такой единицей ≤ 1 или их сумма ≤ 1,5. ИИ подписывает
+# «массовая доля» и величины в процентах («Бумага 62,5; Полиэтилен 30;
+# Стекло 7,5», единица «массовая доля»): × 100 давало 6250 % и пометку «сумма
+# больше 100». Такие числа — проценты
+FRACTION_SUM_MAX = 1.5
+
+
+def fraction_unit(values) -> str:
+    """Единица строк, подписанных долями единицы, по их величинам: «доли» —
+    величины правдоподобны для долей (каждая ≤ 1 или сумма ≤ 1,5; пустой
+    список — тоже «доли»), иначе «%» (подпись единицы не сходится с числами:
+    это проценты). Одно правило для normalize_components / detect_unit и
+    protocol_tables.total_percent / split_impossible."""
+    vals = [float(v) for v in (values or []) if isinstance(v, (int, float))]
+    if not vals or max(vals) <= 1.0 or sum(vals) <= FRACTION_SUM_MAX:
+        return "доли"
+    return "%"
+
+
+def _unit_kind(unit) -> str:
+    """Явная единица строки состава: «мг/кг», «г/кг», «%», «доли» (доли
+    единицы в любом написании — is_unit_fraction, и «ед.») или "" — не
+    единица состава / не указана."""
+    u = str(unit or "").lower().replace(" ", "")
+    if not u:
+        return ""
+    if "мг/кг" in u or "mg/kg" in u or "ppm" in u:
+        return "мг/кг"
+    if "г/кг" in u or "g/kg" in u:
+        return "г/кг"
+    if "%" in u:
+        return "%"
+    if u in ("доли", "долиединицы", "доля", "д.ед.", "д.ед", "ед.") or is_unit_fraction(u):
+        return "доли"
+    return ""
+
+
+def _fraction_of(comps: list) -> str:
+    """fraction_unit по величинам строк с единицей «доли» (_unit_kind); нет
+    таких строк (доли — из подсказки таблицы) — по всем строкам без единицы."""
+    rows = [c for c in comps if isinstance(c, dict)]
+    frac = [c for c in rows if _unit_kind(c.get("unit")) == "доли"] \
+        or [c for c in rows if not str(c.get("unit") or "").strip()]
+    return fraction_unit([parse_value(_comp_number(c)) for c in frac])
+
+
 def detect_unit(comps: list[dict], unit_hint: str = "") -> str:
     """Единица содержания: явная из компонентов/подсказки (%, г/кг, мг/кг,
-    доли единицы), иначе по величине суммы: > 150 — мг/кг, иначе %."""
+    доли единицы в любом написании — is_unit_fraction: «доли ед.», «дол.
+    ед.», «в долях единицы», «д.е.», «мас. доля»; «доли ПДК» — нет), иначе по
+    величине суммы: > 150 — мг/кг, иначе %. Доли — только при величинах
+    долей (fraction_unit): «массовая доля» при числах 62,5 / 30 / 7,5 — «%»."""
     units = {str(c.get("unit") or "").lower().replace(" ", "")
              for c in comps if isinstance(c, dict)} - {""}
     hint = (unit_hint or "").lower().replace(" ", "")
     for u in list(units) + [hint]:
-        if "мг/кг" in u or "mg/kg" in u or "ppm" in u:
-            return "мг/кг"
-        if "г/кг" in u or "g/kg" in u:
-            return "г/кг"
-        if "%" in u:
-            return "%"
-        if u in ("доли", "долиединицы", "доля", "д.ед.", "д.ед", "ед."):
-            return "доли"
+        kind = _unit_kind(u)
+        if kind == "доли":
+            return _fraction_of(comps)
+        if kind:
+            return kind
     # единица не указана: правило эколога (07.09.2026) — сумма > 150 значит
     # мг/кг (так «Картон 169000» из протокола попадало в графу «%»)
-    total = sum(parse_value(c.get("percent", c.get("value"))) or 0.0
+    total = sum(parse_value(_comp_number(c)) or 0.0
                 for c in comps if isinstance(c, dict))
     if total > 150:
         return "мг/кг"
@@ -447,8 +651,43 @@ def is_incomplete_note(note: str) -> bool:
     return INCOMPLETE_MARK in str(note or "")
 
 
+# ПЛ-7 (P2-1 шаг 2; волна ЗП-1): состав из протокола лаборатории печатается
+# числами протокола — при сумме строк 99–101 %, но не 100,00 (± 0,005), он не
+# пересчитывается к 100 (normalize_components(rescale=False)), а получает
+# примечание с этой меткой; документ с таким составом — ЧЕРНОВИК_ (причину
+# пишут waste_passport / waste_composition, зона B8). Снимок ЭКОДОК-12, ТБО
+# 7 33 100 01 72 4: строка-дата «августа» 2626 мг/кг давала 100,26 %, и
+# пересчёт печатал 23,04 / 12,87 / 12,17 вместо 23,1 / 12,9 / 12,2 протокола.
+SUM_MISMATCH_MARK = "сумма строк протокола не 100 %"
+
+
+def is_sum_mismatch_note(note: str) -> bool:
+    return SUM_MISMATCH_MARK in str(note or "")
+
+
+def _round_pct(v: float) -> float:
+    """Содержание, % — до 2 знаков; малое ненулевое, которое округлилось бы в
+    0 (КХА в мг/кг: кадмий 0,5 мг/кг = 0,00005 %), — до 3 значащих цифр, а не
+    0 (ПЛ-226, правка зоны NUM: в паспорте и справке печаталось «0», в расчёте
+    класса Ki = 0)."""
+    r = round(v, 2)
+    if r == 0 and v:
+        return float(f"{v:.3g}")
+    return r
+
+
+def _pct_str(p: float) -> str:
+    """Запись содержания в базе: «23.10»; малое — обычной записью без
+    экспоненты («0.00005», не «0.00» и не «5e-05») — ПЛ-226, зона NUM."""
+    if p and round(p, 2) == 0:
+        from ecodoc.core import num
+        return num.plain(p)
+    return f"{p:.2f}"
+
+
 def normalize_components(comps: list, unit_hint: str = "",
-                         source: str = "", fill_other: bool = False) -> tuple[list[dict], str]:
+                         source: str = "", fill_other: bool = False,
+                         rescale: bool = True) -> tuple[list[dict], str]:
     """Состав → проценты, порядок по убыванию.
 
     Правила (замечания эколога 07.09 и 08.09.2026):
@@ -464,25 +703,86 @@ def normalize_components(comps: list, unit_hint: str = "",
         только явно (fill_other=True — ручной режим), по умолчанию — никогда;
       * синтетические «Прочие компоненты (неидентифицированные)» прошлых
         версий из входа вычищаются;
-      * формат «21.14» (в документах точка меняется на запятую).
+      * формат «21.14» (в документах точка меняется на запятую);
+      * rescale=False — состав из протокола лаборатории (ПЛ-7): сумма 99–101 %,
+        отличная от 100,00 больше чем на 0,005, к 100 НЕ приводится — значения
+        как прочитаны (до 2 знаков), по убыванию, остаток округления никуда не
+        дописывается, примечание начинается с SUM_MISMATCH_MARK («сумма строк
+        протокола не 100 %: N % — числа напечатаны как в протоколе, без
+        пересчёта; сверьте с листом «Результат расчёта компонентного состава»»).
+        По умолчанию (ООС/ПНООЛР, паспорт-скан, ручной ввод) — пересчёт, как
+        прежде (правило эколога 07.09.2026).
     Возвращает (список {name, percent, value}, примечание)."""
     items: list[tuple[str, float]] = []
     skipped: list[str] = []
+    foreign: list[str] = []
     raw = [c for c in strip_synthetic(comps) if isinstance(c, dict)
            and str(c.get("name") or "").strip()]
     if not raw:
         return [], ""
+    # компоненты с единицами среды (мг/л, мг/дм³ — концентрации сточной воды
+    # ООС «до очистки», мг/м³ — выбросы) — это КХА среды, а не морфология
+    # отхода: в состав не идут (СР-СОСТ D4: осадок 7 23 102 02 39 4 получал
+    # «взвешенные вещества 0,45 %» из 4500 мг/л)
+    kept = []
+    dens: list[str] = []
+    for c in raw:
+        val_s = str(_comp_number(c) or "")
+        # насыпная плотность (кг/м3, «кг/м³ (насыпная)», «кг/м3*», «1500
+        # кг/м3» в величине) — свойство отхода, не компонент состава: ни в
+        # проценты, ни в «единицы среды» (одно правило — density_row_shown)
+        shown = density_row_shown(c)
+        if shown:
+            dens.append(density_label(c))
+            continue
+        if is_foreign_unit(c.get("unit")) or is_ph_row(c):
+            # водородный показатель — при любой единице строки (пустой, «%»)
+            shown_u = (str(c.get("unit") or "").strip() if is_foreign_unit(c.get("unit"))
+                       else "ед. pH")
+            foreign.append(f"{str(c.get('name')).strip()} ({shown_u})")
+            continue
+        # единица бывает и внутри величины (в пометке — сама величина):
+        # «4500 мг/л (до очистки)» (ИИ из ООС) — концентрация среды; кратность
+        # ПДК («1,2 ПДК», «1,09 раз», «0,4 доли ПДК») — не содержание; «12,5
+        # (0,4 ПДК)» у единицы состава — содержание с припиской кратности,
+        # компонент остаётся (_ratio_value)
+        if _is_conc_unit(val_s) or _ratio_value(val_s, c.get("unit"), unit_hint):
+            foreign.append(f"{str(c.get('name')).strip()} ({val_s.strip()})")
+            continue
+        kept.append(c)
+    raw = kept
+    dens_note = ("не компоненты состава (единицы плотности): " + ", ".join(dens)) if dens else ""
+    if not raw:
+        why = []
+        if foreign:
+            why.append("в состав не приняты компоненты с единицами среды (мг/л, мг/дм³, "
+                       "мг/м³ — концентрации воды/воздуха, не состав отхода): " + ", ".join(foreign))
+        if dens_note:
+            why.append(dens_note)
+        return [], "; ".join(why)
     unit = detect_unit(raw, unit_hint)
     div = _DIV[unit]
+    # строки, подписанные долями единицы, — одна единица на все (по их
+    # величинам вместе, fraction_unit), а не по каждой строке отдельно
+    frac = _fraction_of(raw)
     for c in raw:
-        val = parse_value(c.get("percent", c.get("value")))
-        name = str(c.get("name")).strip()
+        val = parse_value(_comp_number(c))
+        # имя по словарю только когда прочитано с искажением («Tapa из черных
+        # металлов», «Пл лиэтилентереф г адат»); совпавшее со словарём с
+        # точностью до регистра — как записано в источнике («бумага» из ООС/
+        # паспорта остаётся «бумага»: имена ООС/паспортов не переписываются)
+        raw_name = str(c.get("name")).strip()
+        name = clean_component_name(raw_name) or raw_name
+        if _same_spelling(name, raw_name):
+            name = raw_name
         if val is None:
             skipped.append(name)
             continue
         # у компонента своя единица (в одном протоколе «96,5 %» и «23000
         # мг/кг») — пересчитывается по ней, общая единица — для строк без неё
         own = detect_unit([c]) if str(c.get("unit") or "").strip() else unit
+        if _unit_kind(c.get("unit")) == "доли":
+            own = frac
         val = val / _DIV.get(own, div)
         if val <= 0:
             continue
@@ -497,17 +797,29 @@ def normalize_components(comps: list, unit_hint: str = "",
         notes.append(f"содержание пересчитано из {unit} в %")
     if skipped:
         notes.append("без содержания пропущены: " + ", ".join(skipped))
+    if foreign:
+        notes.append("не приняты компоненты с единицами среды (мг/л, мг/дм³, мг/м³ — "
+                     "не состав отхода): " + ", ".join(foreign))
+    if dens_note:
+        notes.append(dens_note)
     complete = COMPLETE_MIN <= total <= COMPLETE_MAX
     if not complete and fill_other and total < COMPLETE_MIN:
         items.append((_OTHER, 100.0 - total))
         notes.append(f"сумма {total:.2f} % дополнена строкой «{_OTHER}» до 100 %")
         complete, total = True, 100.0
     items.sort(key=lambda x: -x[1])
-    if complete:
+    if complete and not rescale:
+        # числа протокола — как прочитаны: ни пересчёта, ни остатка округления
+        rounded = [_round_pct(v) for _, v in items]
+        if abs(total - 100.0) > 0.005:
+            notes.insert(0, f"{SUM_MISMATCH_MARK}: {total:.2f} % — числа напечатаны как в "
+                            f"протоколе, без пересчёта; сверьте с листом «Результат "
+                            f"расчёта компонентного состава»")
+    elif complete:
         if abs(total - 100.0) > 0.005:
             items = [(n, v * 100.0 / total) for n, v in items]
             notes.append(f"сумма {total:.2f} % приведена к 100 %")
-        rounded = [round(v, 2) for _, v in items]
+        rounded = [_round_pct(v) for _, v in items]
         rest = round(100.0 - sum(rounded), 2)
         if rest:
             idx = len(rounded) - 1
@@ -515,25 +827,319 @@ def normalize_components(comps: list, unit_hint: str = "",
                 idx = 0
             rounded[idx] = round(rounded[idx] + rest, 2)
     else:
-        rounded = [round(v, 2) for _, v in items]
+        rounded = [_round_pct(v) for _, v in items]
         where = f" — проверьте {source}" if source else " — проверьте протокол/ООС"
         over = " (сумма больше 100 — лишние строки или единицы)" if total > COMPLETE_MAX else ""
         notes.insert(0, f"{INCOMPLETE_MARK}: {total:.1f} %{over}{where}")
-    out = [{"name": n, "percent": f"{p:.2f}", "value": p}
+    out = [{"name": n, "percent": _pct_str(p), "value": p}
            for (n, _), p in zip(items, rounded)]
     return out, "; ".join(notes)
 
 
-def fmt_pct(v) -> str:
-    """21.14 → «21,14»; уже строка — только запятая вместо точки."""
+def fmt_pct(v, trim: bool = False) -> str:
+    """21.14 → «21,14»; уже строка — только запятая вместо точки.
+
+    trim=True — как в протоколе и паспорте эколога (СР-ПАСП № 15, СР-СОСТ
+    D18): до двух знаков без хвостовых нулей — «23,1», «100», «12,25»."""
+    if trim:
+        return fmt_pct_short(v)
+    from ecodoc.core import num as _num
     if isinstance(v, (int, float)):
-        return f"{float(v):.2f}".replace(".", ",")
-    return str(v or "").strip().replace(".", ",")
+        text = f"{float(v):.2f}"
+        if v and float(text) == 0:
+            return _num.doc(float(v))        # малое — целиком (ПЛ-226, зона NUM)
+        return text.replace(".", ",")
+    # строка с экспонентой («9E-7») — обычной записью (ПЛ-226, зона NUM)
+    return _num.doc(str(v or "").strip()).replace(".", ",")
+
+
+def fmt_pct_short(v) -> str:
+    """Процент без хвостовых нулей: 23.10 → «23,1», 100.0 → «100», «12.25» →
+    «12,25»; нечисловая строка (пометка) — как есть."""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, (int, float)):
+        num = float(v)
+    else:
+        s = str(v or "").strip()
+        if not s:
+            return ""
+        try:
+            num = float(s.replace(",", ".").replace(" ", ""))
+        except ValueError:
+            return s.replace(".", ",")
+    text = f"{num:.2f}".rstrip("0").rstrip(".")
+    if num and text in ("0", "-0"):
+        # малое содержание не округляется в «0» (ПЛ-226, правка зоны NUM:
+        # 0,0000009 % ртути печаталось «0»); без экспоненты
+        from ecodoc.core import num as _num
+        return _num.doc(num)
+    return text.replace(".", ",")
 
 
 def components_total(comps: list) -> float:
     return round(sum(parse_value(c.get("percent")) or 0.0
                      for c in comps if isinstance(c, dict)), 2)
+
+
+# ──────────────── канонические имена компонентов (морфология / КХА) ────────────────
+#
+# проверка объектов 19.09.2026: OCR сканов лаборатории Л давал «Bymara», «етон (Goi)»,
+# «Кирнич», «Штукшурка», а строка «р Итеюо 100,0» («Итого»)
+# становилась компонентом. Имена компонентов из протоколов состава — из
+# небольшого словаря; распознанное имя подтягивается к ближайшему словарному
+# (латинские двойники → кириллица, сходство ≥ 0,72), мусор («аы nag», «онн»,
+# «Итого») отбрасывается. Словарь — только для сопоставления: если сходства
+# нет, имя остаётся как прочитано (в справочник ничего не «додумывается»).
+COMPONENT_NAMES = (
+    "Бумага", "Картон", "Полиэтилен", "Полиэтилентерефталат", "Полипропилен",
+    "Полистирол", "Поливинилхлорид", "Пищевые отходы", "Стекло", "Текстиль",
+    "Текстиль (х/б)", "Текстиль (нетканый материал)", "Древесина", "Резина",
+    "Кирпич (бой)", "Бетон (бой)", "Бетон", "Керамика", "Штукатурка", "Гипс",
+    "Лом чёрных металлов (железо)", "Лом цветных металлов (алюминий)",
+    "Лом цветных металлов (алюминиевая фольга, тара)", "Лом стали (железо)",
+    "Прочее (неклассифицируемые материалы)", "Почвообразующие породы",
+    "Отходы растительного происхождения (листья, трава)",
+    "Минеральное волокно", "Минеральная вата", "Стекловолокно",
+    "Массовая доля влаги", "Массовая доля золы (зольности)",
+    "Массовая доля нефтепродуктов", "Влага", "Зола", "Нефтепродукты",
+    "Гравий", "Песок", "Щебень", "Грунт", "Лакокрасочные материалы", "Битум",
+    "Асфальт", "Цемент", "Шлак", "Опилки", "Пластик", "Полиуретан",
+    "Пенополистирол", "Синтетический каучук", "Кожа", "Кость", "Фольга",
+    # протоколы лаборатории Л трёх объектов проверки (СР-СОСТ D2):
+    "Бумага, картон", "Линолеум", "Полиэтилен (плёнка)", "Материалы штукатурные",
+    "Рубероид", "Лом чёрных металлов", "Лом цветных металлов",
+    "Лом стальных изделий", "Тара из чёрных металлов", "Стекловата",
+    "Пенопласт", "Поливинилхлорид (ПВХ)", "Пластмасса",
+)
+
+# Аналиты КХА (вещества протоколов воды/воздуха/вытяжки), а не компоненты
+# морфологии: к словарю не подтягиваются даже при похожести («Метанол» ≠
+# «Металл», «Стирол» ≠ «Полистирол», «Этилен» ≠ «Полиэтилен» — ревью C1 № 2)
+_ANALYTE_NAMES = frozenset((
+    "метанол", "этанол", "стирол", "этилен", "пропилен", "фенол", "формальдегид",
+    "бензол", "толуол", "ксилол", "этилбензол", "аммиак", "ацетон", "бутанол",
+    "хлор", "сероводород", "метан", "бутан", "пропан", "гексан", "полиэтиленгликоль",
+    "пластилин", "нитраты", "нитриты", "сульфаты", "хлориды", "фосфаты", "фториды",
+    "цианиды", "кадмий", "свинец", "цинк", "медь", "никель", "ртуть", "мышьяк",
+    "хром", "марганец", "кобальт", "железо", "алюминий", "ванадий", "бенз а пирен",
+    "бензапирен", "хпк", "бпк", "бпк5", "взвешенные вещества", "сухой остаток",
+    "водородный показатель", "рн",
+))  # в написании _name_key (строчные, без знаков; латиница → кириллица)
+
+# латинские двойники и типичные подмены OCR (только для сопоставления имён)
+_OCR_HOMOGLYPHS = str.maketrans({
+    "A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К", "M": "М",
+    "O": "О", "P": "Р", "T": "Т", "X": "Х", "Y": "У", "J": "Л", "I": "І",
+    "a": "а", "c": "с", "e": "е", "o": "о", "p": "р", "x": "х", "y": "у",
+    "m": "м", "r": "г", "n": "п", "u": "и", "k": "к", "t": "т", "b": "ь",
+    "h": "н", "i": "і", "g": "д", "l": "л", "w": "ш", "z": "з", "s": "ѕ",
+    "v": "в", "d": "д", "f": "ф", "6": "б",
+})
+_VOWELS = set("аеёиоуыэюяaeiouy")
+_TOTAL_WORDS = ("итого", "всего", "сумма", "итог")
+
+
+def _name_key(s: str) -> str:
+    s = str(s or "").translate(_OCR_HOMOGLYPHS).lower().replace("ё", "е")
+    s = re.sub(r"[^a-zа-яіѕ0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# OCR-искажения имён компонентов, которые по сходству букв к словарю не
+# подтягиваются (сходство 0,43–0,73), — ДОСЛОВНО из прочитанных протоколов
+# лаборатории Л (проверка объектов, объект А; волна A, зона C3, 28.10.2026):
+#   «flonnpommen»  — ТБО, протокол № N-1, лист 2 (снимок -7, запись [0]);
+#   «Beno (Goi»    — мусор, протокол № N-3, лист 8 ([2]);
+#   «Macoona ОЛЕ ИЛаг» / «Масоопа ОЛЕ ИЛаг» — осадок, протокол № M-2, лист 5 ([9]);
+#   «Лнножум»      — линолеум, протокол № M-4, лист 12 ([11]);
+#   «Кар юн»       — картон (СР-СОСТ D2, OCR_FINEREADER.md: FineReader по
+#                    листу 2 протокола ТБО № N-1).
+# Ключ — _name_key (строчные, латинские двойники → кириллица). Список только
+# для сопоставления: новое искажение сюда попадает после того, как его
+# увидели в документе, ничего не «додумывается». Пара «J pesecuna» →
+# Древесина из комментария 19.09 снята (ревью C3 28.10): такой строки нет ни
+# в одном кэше текстов трёх площадок — не подтверждена документом.
+COMPONENT_OCR_ALIASES: dict[str, str] = {
+    _name_key(raw): canon for raw, canon in (
+        ("flonnpommen", "Полипропилен"),
+        ("Beno (Goi", "Бетон (бой)"),
+        ("Macoona ОЛЕ ИЛаг", "Массовая доля влаги"),
+        ("Масоопа ОЛЕ ИЛаг", "Массовая доля влаги"),
+        ("Лнножум", "Линолеум"),
+        ("Кар юн", "Картон"),
+    )
+}
+
+
+def alias_component(name) -> str:
+    """Словарное имя для OCR-искажения, уже виденного в протоколах
+    (COMPONENT_OCR_ALIASES); пусто — такого искажения в списке нет. Применяется
+    только к строкам таблиц протоколов (protocol_tables._named_sub /
+    canonize_substances), а не ко всякому имени: clean_component_name по
+    сходству такие имена не трогает (ревью C1 — «Кар юн», «Лнножум» без
+    двойника остаются как прочитаны)."""
+    key = _name_key(name)
+    if not key:
+        return ""
+    return COMPONENT_OCR_ALIASES.get(key) or COMPONENT_OCR_ALIASES.get(key.replace(" ", "")) or ""
+
+
+def _same_spelling(canon: str, raw: str) -> bool:
+    """Прочитанное имя — то же словарное слово с точностью до регистра/ё
+    (без латиницы и OCR-мусора): «бумага» ≡ «Бумага», но «Tapa из черных
+    металлов» ≠ «Тара из чёрных металлов» (латиница — искажение)."""
+    r = str(raw or "")
+    if re.search(r"[A-Za-z]", r):
+        return False
+    norm = lambda x: re.sub(r"\s+", " ", str(x or "")).strip().casefold().replace("ё", "е")
+    return norm(canon) == norm(r)
+
+
+def is_total_row(name) -> bool:
+    """«Итого», «Всего», а также их OCR-искажения («р Итеюо», «Toro:»,
+    «-- того:»): строка суммы, а не компонент."""
+    import difflib
+    key = _name_key(name)
+    if not key:
+        return False
+    words = key.split()
+    if len(key) > 24:
+        return False
+    for w in words:
+        if any(w == t for t in _TOTAL_WORDS) or "того" in w:
+            return True
+        if len(w) >= 4 and max(difflib.SequenceMatcher(None, w, t).ratio()
+                               for t in _TOTAL_WORDS) >= (0.6 if len(w) >= 5 else 0.75):
+            return True
+    return False
+
+
+def is_junk_component_name(name) -> bool:
+    """Имя компонента — OCR-мусор: меньше 3 букв, нет гласных, нет ни одного
+    слова из ≥ 3 букв, либо это строка «Итого»."""
+    key = _name_key(name)
+    letters = re.sub(r"[^a-zа-яіѕ]", "", key)
+    if len(letters) < 3 or not (set(letters) & _VOWELS):
+        return True
+    if not re.search(r"[a-zа-я]{3,}", key):
+        return True
+    return is_total_row(name)
+
+
+def has_ocr_signs(name) -> bool:
+    """Признаки OCR-искажения в прочитанном имени: латиница рядом с
+    кириллицей, обрывки слов из 1–2 букв («Пл лиэтилентереф г адат»),
+    небуквенный мусор («Пено! юлистирол», «[»), цифры внутри слова."""
+    raw = str(name or "")
+    if re.search(r"[A-Za-z]", raw):
+        return True
+    if re.search(r"[^\w\s(),./\-–—%]", raw):
+        return True
+    if re.search(r"[А-Яа-яЁё]\d|\d[А-Яа-яЁё]", raw):
+        return True
+    words = re.findall(r"[А-Яа-яЁё]+", raw)
+    return any(len(w) <= 2 for w in words) and len(words) >= 2
+
+
+def canonical_component(name, min_ratio: float = 0.72) -> str:
+    """Ближайшее словарное имя компонента (COMPONENT_NAMES) для прочитанного
+    OCR имени; пусто — если ничего похожего нет. Точное совпадение (после
+    нормализации) — сразу."""
+    import difflib
+    key = _name_key(name)
+    if not key or len(key) < 3:
+        return ""
+    # OCR-разрывы слова («Пл лиэтилентереф г адат», «Пищевые от ходы», «Поли
+    # этилен»): сравнение и без пробелов — словарное имя узнаётся по буквам
+    key_nospace = key.replace(" ", "")
+    for canon in COMPONENT_NAMES:
+        ck = _name_key(canon)
+        if key == ck or key_nospace == ck.replace(" ", ""):
+            return canon
+    # аналит КХА («Метанол», «Стирол», «Свинец») — не компонент морфологии,
+    # к словарю не подтягивается (ревью C1 № 2)
+    if key in _ANALYTE_NAMES or key_nospace in _ANALYTE_NAMES:
+        return ""
+    # короткие имена (≤ 5 букв: «Зола», «Гипс», «Кожа») — только почти точное
+    # совпадение, иначе «Золото» стало бы «Золой»; чистое кириллическое имя
+    # без OCR-признаков (латиница, обрывки слов, небуквенный мусор) — только
+    # при сходстве ≥ 0,85: «Пластилин» ≠ «Пластик», «Пропилен» ≠ «Полипропилен»
+    if len(key_nospace) <= 5:
+        need = max(min_ratio, 0.9)
+    elif not has_ocr_signs(name):
+        need = max(min_ratio, 0.85)
+    else:
+        need = min_ratio
+    best, best_ratio = "", 0.0
+    for canon in COMPONENT_NAMES:
+        ck = _name_key(canon)
+        # первое слово тоже сравниваем: «Кирнич (Goi)» ↔ «Кирпич (бой)»
+        ratio = max(difflib.SequenceMatcher(None, key, ck).ratio(),
+                    difflib.SequenceMatcher(None, key_nospace, ck.replace(" ", "")).ratio())
+        if ratio > best_ratio:
+            best, best_ratio = canon, ratio
+    if best_ratio >= need:
+        return best
+    # без скобок: «Лом чёрных металлов» ↔ «Лом чёрных металлов (железо)»;
+    # «Кирнич (Goi)» ↔ «Кирпич (бой)» — по первому слову, если скобки есть у обоих
+    raw = str(name or "")
+    bare = _name_key(re.sub(r"\(.*?\)", " ", raw))
+    has_paren = "(" in raw
+    for canon in COMPONENT_NAMES:
+        cb = _name_key(re.sub(r"\(.*?\)", " ", canon))
+        if not cb or ("(" in canon) != has_paren:
+            continue
+        if bare and difflib.SequenceMatcher(None, bare, cb).ratio() >= 0.8:
+            return canon
+    # слово, разорванное OCR пробелом («Дреасс ина» — FineReader по снимку
+    # листа 8 пакета протоколов серии M, сходство с пробелом 0,78 < 0,85): без пробелов
+    # читается как словарное имя (сходство ≥ 0,75), а слов в прочитанном
+    # больше, чем в словарном; имя со скобками сюда не доходит
+    n_words = len(key.split())
+    if n_words >= 2 and not has_paren:
+        for canon in COMPONENT_NAMES:
+            ck = _name_key(canon)
+            if len(ck.split()) < n_words and difflib.SequenceMatcher(
+                    None, key_nospace, ck.replace(" ", "")).ratio() >= 0.75:
+                return canon
+    return ""
+
+
+def similar_component(name) -> tuple[str, float]:
+    """Ближайшее словарное имя компонента и сходство с ним (0–1) БЕЗ порога —
+    для подсказки «похоже на «Линолеум»» к имени, которое словарь не узнал
+    («Лнножум» ↔ «Линолеум» ≈ 0,6, «Масоопа ОЛЕ ИЛаг» ↔ «Массовая доля влаги»
+    ≈ 0,65; ревью зоны P № 1). («», 0.0) — имени нет."""
+    import difflib
+    key = _name_key(name)
+    if not key or len(key) < 3:
+        return "", 0.0
+    key_nospace = key.replace(" ", "")
+    best, best_ratio = "", 0.0
+    for canon in COMPONENT_NAMES:
+        ck = _name_key(canon)
+        ratio = max(difflib.SequenceMatcher(None, key, ck).ratio(),
+                    difflib.SequenceMatcher(None, key_nospace, ck.replace(" ", "")).ratio())
+        if ratio > best_ratio:
+            best, best_ratio = canon, ratio
+    return best, round(best_ratio, 3)
+
+
+def clean_component_name(name) -> str:
+    """Имя компонента для документа: словарное, если распознанное на него
+    похоже; иначе — как прочитано (с латинскими двойниками → кириллица,
+    если после замены слово стало русским)."""
+    raw = re.sub(r"\s+", " ", str(name or "")).strip(" -–—|[]:;,.'`‘’“”\"")
+    canon = canonical_component(raw)
+    if canon:
+        return canon
+    if re.search(r"[A-Za-z]", raw) and re.search(r"[А-Яа-яЁё]", raw):
+        # смешанное написание («Tapa из черных металлов») — двойники в кириллицу
+        fixed = raw.translate(_OCR_HOMOGLYPHS)
+        if not re.search(r"[A-Za-z]", fixed):
+            return fixed
+    return raw
 
 
 # ──────────────────────────── отбор протокола ────────────────────────────
@@ -553,27 +1159,763 @@ def _words(s: str) -> set[str]:
 _FOREIGN_UNITS = ("мг/м3", "мг/м³", "мг/куб", "г/с", "г/сек", "т/год", "мг/дм3",
                   "мг/дм³", "мг/л", "г/л", "мкг/м3", "мкг/м³", "мг/ч", "кг/ч",
                   "дба", "дб", "ед. ph", "ед.ph", "клеток", "экз/", "кое")
+# П4-14 (ЗП-5): концентрации в воздухе/газе — г/м3, г/м³, мг/нм3, г/нм3, мкг/нм3,
+# г/куб.м (по подстроке «мг/м3» они не ловились: «мг/м3» не часть «г/м3» и
+# «мг/нм3» — протокол замеров выбросов в г/м3 считался составом отхода)
+# Левая граница (?<!к): «кг/м3», «кг/м³» — насыпная плотность отхода, не
+# концентрация в воздухе (подстрока «г/м3» в «кг/м3» отклоняла протокол
+# «песок 100 % + насыпная плотность 1500 кг/м3» как протокол среды). Граница —
+# только буква «к», а не любая буква: пробелы удаляются до поиска, «концентрация
+# г/м3» превращается в «концентрацияг/м3» и должна ловиться
+_AIR_CONC_UNIT_RX = re.compile(r"(?<!к)(?:мк|м)?г/н?(?:м3|м³|м\^3|куб)")
+# Х-300 (б): кратность ПДК/ОДК — «раз», «раза» («1,2 раза» — обычное написание
+# превышения), «кратн…», «ПДК», «ОДК», «доли ПДК», «д. ПДК» (экспертное
+# заключение по грунту: ртуть/свинец/цинк «1,09 раз» — кратность, не состав
+# отхода); по целому слову: «раз» не ловит «разб…», «разм…»
+_RATIO_UNIT_RX = re.compile(r"(?<![а-яa-z])(?:раза?|кратн[а-я]*|пдк|одк)(?![а-яa-z])")
+# единица состава отхода вне скобок: «мг/кг (ПДК 23)» — мг/кг с припиской
+# норматива, а не кратность
+_COMPOSITION_UNIT_RX = re.compile(r"%|(?:мк|м)?г/кг|mg/kg|g/kg|ppm|млн\s*[-−]\s*1|доли\s*ед|д\.\s*ед")
+_BRACKETS_RX = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+
+
+def is_ratio_unit(unit) -> bool:
+    """Единица — кратность ПДК/ОДК среды (почва, вода): «раз», «раза»,
+    «кратн…», «ПДК», «ОДК», «доли ПДК», «д. ПДК» (по целому слову). Единица
+    состава с припиской норматива в скобках («мг/кг (ПДК 23)», «% (ОДК 5)») —
+    не кратность: вне скобок стоит единица состава и нет слова кратности."""
+    u = str(unit or "").lower().replace("ё", "е")
+    if not _RATIO_UNIT_RX.search(u):
+        return False
+    outside = _BRACKETS_RX.sub(" ", u)
+    if _COMPOSITION_UNIT_RX.search(outside) and not _RATIO_UNIT_RX.search(outside):
+        return False
+    return True
+
+
+def _is_conc_unit(unit) -> bool:
+    """Единица (или строка величины с единицей) — концентрация среды / выброс
+    / физфактор: мг/л, мг/дм³, мг/м³, г/м³, мг/нм³, г/с, дБА… Кратность ПДК
+    сюда не входит (is_ratio_unit). Водородный показатель — в любой раскладке
+    («ед. pH», «ед. рН» кириллицей, «единицы рН»): это свойство водной
+    вытяжки или воды, а не массовая доля."""
+    low = str(unit or "").lower().replace("ё", "е").strip()
+    u = low.replace(" ", "")
+    if not u or is_density_unit(unit) or is_density_unit(u):
+        return False                # «г/см3» — плотность, а не «г/с» выброса
+    if any(f.replace(" ", "") in u for f in _FOREIGN_UNITS):
+        return True
+    if _PH_RX.search(low):
+        return True
+    return bool(_AIR_CONC_UNIT_RX.search(u))
+
+
+# водородный показатель отдельным словом: «pH», «рН» (кириллица), «pН», «р Н»
+# — латиница и кириллица вперемешку (OCR, ИИ); слева и справа не буква
+_PH_RX = re.compile(r"(?<![а-яa-z])[рp]\s?[нh](?![а-яa-z])")
+_PH_NAME_RX = re.compile(r"водородн[а-я]*\s+показател|(?<![а-яa-z])[рp]\s?[нh](?![а-яa-z])")
+
+
+def is_ph_row(sub) -> bool:
+    """Строка результатов — водородный показатель (pH): по наименованию
+    («Водородный показатель (рН)», «pH водной вытяжки») или по единице («ед.
+    рН» в любой раскладке). Это не компонент состава и не массовая доля: в
+    состав не идёт при любой единице строки (пустой, «%» таблицы по
+    умолчанию)."""
+    if not isinstance(sub, dict):
+        return False
+    name = str(sub.get("name") or "").lower().replace("ё", "е")
+    if _PH_NAME_RX.search(name):
+        return True
+    return bool(_PH_RX.search(str(sub.get("unit") or "").lower().replace("ё", "е")))
+
+
+def is_composition_unit(unit) -> bool:
+    """Явная единица массовой доли компонента: «%» (в том числе «мас. %»,
+    «% масс.»), мг/кг, г/кг, мкг/кг, ppm, «доли», «доли ед.», «массовая
+    доля». Пустая единица, концентрации среды, кратность ПДК и плотность —
+    нет."""
+    u = re.sub(r"\s+", " ", str(unit or "").lower().replace("ё", "е")).strip()
+    if not u or is_foreign_unit(u) or is_density_unit(u):
+        return False
+    return bool(_COMPOSITION_UNIT_RX.search(_BRACKETS_RX.sub(" ", u))
+                or _MASS_SHARE_UNIT_RX.search(u) or is_unit_fraction(u))
+
+
+def is_foreign_unit(unit) -> bool:
+    """Единица — не единица состава отхода (%, мг/кг, г/кг, доли), а
+    концентрация среды / выброс / физфактор: мг/л, мг/дм³, мг/м³, г/м³,
+    мг/нм³, г/с, дБА…, либо кратность ПДК/ОДК («раз», «раза», «доли ПДК»).
+    «кг/м3» (насыпная плотность) — не единица среды."""
+    raw = str(unit or "").lower().replace("ё", "е").strip()
+    if not raw:
+        return False
+    return _is_conc_unit(raw) or is_ratio_unit(raw)
+
+
+# единица плотности в НАЧАЛЕ графы единицы, без якоря конца: за ней бывает
+# приписка («кг/м³ насыпная», «кг/м3, насыпная»); справа — не цифра и не буква
+# («кг/м30», «г/см» — не плотность). Пробелы до поиска не удаляются: иначе
+# «кг/м³ насыпная» слилось бы в «кг/м³насыпная» и граница справа не сработала
+_DENSITY_UNIT_RX = re.compile(
+    r"\s*(?:(?:кг|т)\s*/\s*(?:м\s*3|м³|м\^3|куб\.?\s*м?|дм\s*3|дм³)"
+    r"|г\s*/\s*(?:см\s*3|см³|см\^3))(?![0-9a-zа-я])")
+# знак сноски у единицы: «кг/м3*», «кг/м3†», «кг/м3 1)»
+_FOOTNOTE_RX = re.compile(r"[*†]+|(?<=\s)\d\)")
+
+
+def is_density_unit(unit) -> bool:
+    """Единица плотности (насыпная плотность отхода): кг/м³, т/м³, кг/дм³,
+    г/см³ — не единица состава и не единица среды. Узнаётся и с припиской в
+    скобках («кг/м³ (насыпная)», «т/м3 (насыпн.)»), с хвостовым словом («кг/м3
+    насыпная», «кг/м3, насыпная»), со сноской («кг/м3*», «кг/м3 1)») и
+    целиком в скобках («(кг/м3)», «[т/м³]» — скобки у самой единицы
+    снимаются): приписки в скобках и знаки сноски убираются, единица ищется в
+    начале строки. «% (кг/м3)», «мг/кг (при плотности 1,5 г/см3)», «мг/м3»,
+    «кг/м2» — не плотность."""
+    u = str(unit or "").lower().replace("ё", "е").strip()
+    whole = re.fullmatch(r"[(\[]\s*([^()\[\]]*?)\s*[)\]]\s*[*†]*", u)
+    if whole:
+        u = whole.group(1)
+    u = _FOOTNOTE_RX.sub(" ", _BRACKETS_RX.sub(" ", u))
+    return bool(u.strip()) and bool(_DENSITY_UNIT_RX.match(u))
+
+
+# единица плотности внутри строки величины: «1500 кг/м3», «1,5 г/см³»; слева
+# не буква — «мкг/м3» (концентрация) сюда не попадает
+_DENSITY_IN_VALUE_RX = re.compile(
+    r"(?<![а-яa-z])(?:(?:кг|т)/(?:м3|м³|м\^3|куб\.?м?|дм3|дм³)|г/(?:см3|см³|см\^3))")
+
+
+def _density_value(val) -> bool:
+    """Строка величины несёт единицу плотности вне скобок («1500 кг/м3»,
+    «1,5 г/см3») — насыпная плотность, не содержание компонента."""
+    v = _BRACKETS_RX.sub(" ", str(val or "").lower().replace("ё", "е")).replace(" ", "")
+    return bool(v) and bool(_DENSITY_IN_VALUE_RX.search(v))
+
+
+def density_row_shown(sub) -> str:
+    """Строка результатов — плотность отхода (насыпная плотность), а не
+    содержание компонента: единица плотности в графе единицы (is_density_unit,
+    в том числе с припиской и сноской) или в самой величине («1500 кг/м3»,
+    _density_value). Возвращает то, что показать в пометке, — единицу или
+    величину с единицей; пусто — строка не плотность.
+
+    Одно правило отделения строк плотности для состава (normalize_components),
+    суммы протокола и невозможной величины (protocol_tables.total_percent,
+    impossible_value → split_impossible): строка плотности в состав не идёт,
+    сумму не пересчитывает и «больше 100 %» не считается."""
+    if not isinstance(sub, dict):
+        return ""
+    unit = sub.get("unit")
+    if is_density_unit(unit):
+        return str(unit).strip()
+    for key in ("value", "percent"):
+        val = sub.get(key)
+        if isinstance(val, str) and _density_value(val):
+            return val.strip()
+    # единица в наименовании показателя «Насыпная плотность, кг/м3» (графа
+    # единицы пуста): только когда показатель и есть плотность (наименование
+    # начинается с «плотность» / «насыпная (объёмная) плотность»); «Песок (1,5
+    # г/см3)», «Полиэтилен высокой плотности» не трогаем. Единица отделена
+    # запятой, скобкой или просто пробелом («Насыпная плотность кг/м3»,
+    # «Плотность т/м3», «Плотность (т/м³)»): пробелы не удаляются до поиска —
+    # иначе «плотностьт/м3» слипалось и граница слева не срабатывала
+    name = str(sub.get("name") or "").lower().replace("ё", "е").strip()
+    if _DENSITY_NAME_START_RX.match(name):
+        m = _DENSITY_IN_NAME_RX.search(name)
+        if m:
+            return re.sub(r"\s+", "", m.group(0))
+        # волна ЗП-10 (PROT9-2): показатель назван плотностью, а единица не
+        # прочитана (OCR, ИИ) или не единица плотности («%» от ИИ) — всё равно
+        # не компонент состава: «Насыпная плотность | | 1,5» печаталась в
+        # графе «Состав» как «1,5%». Возвращается сама единица или
+        # DENSITY_NO_UNIT; величина в графу плотности — density_t_m3
+        unit_s = str(unit or "").strip()
+        return unit_s or DENSITY_NO_UNIT
+    return ""
+
+
+# наименование показателя — плотность отхода: начинается с «плотность…»
+# («Плотность насыпная») или «(насыпная|объёмная|кажущаяся|истинная|средняя)
+# плотность»; «Полиэтилен высокой плотности» началом не совпадает
+_DENSITY_NAME_START_RX = re.compile(r"(?:(?:насыпн|объемн|кажущ|истинн|средн)[а-я]*\s+)?плотност")
+# строка плотности без единицы плотности (единица не прочитана) — признак
+# density_row_shown и пометка у величины, поставленной в графу плотности
+DENSITY_NO_UNIT = "единица не указана"
+DENSITY_NO_UNIT_NOTE = "единица не указана — проверьте"
+
+
+def density_label(sub) -> str:
+    """Строка плотности для пометки «не компоненты состава (единицы
+    плотности): …»: «Насыпная плотность (1500 кг/м3)»; без единицы плотности
+    — с величиной: «Насыпная плотность 1,5 (единица не указана)». Пусто —
+    строка не плотность."""
+    shown = density_row_shown(sub)
+    if not shown:
+        return ""
+    name = str(sub.get("name") or "?").strip()
+    if _DENSITY_IN_NAME_RX.search(shown.lower().replace("ё", "е")):
+        return f"{name} ({shown})"
+    val = _comp_number(sub)
+    val_s = str(val).strip() if val is not None else ""
+    return f"{name} {val_s} ({shown})" if val_s else f"{name} ({shown})"
+
+
+def density_t_m3(sub) -> tuple[float | None, str]:
+    """Насыпная плотность строки результатов (density_row_shown) в т/м³ и
+    пометка к ней. С единицей плотности: кг/м³ ÷ 1000, т/м³, кг/дм³, г/см³ —
+    как есть; вне 0,05–8 т/м³ — None (единица не сходится с величиной). Без
+    единицы плотности (DENSITY_NO_UNIT или «%» от ИИ) — только правдоподобное
+    число: 0,05–8 → т/м³, 50–8000 → кг/м³ ÷ 1000, с пометкой
+    DENSITY_NO_UNIT_NOTE; иначе (None, "") — величина только в пометке «не
+    компоненты состава». Не плотность — (None, "")."""
+    shown = density_row_shown(sub)
+    if not shown:
+        return None, ""
+    raw = sub.get("percent") if sub.get("percent") not in (None, "") else sub.get("value")
+    txt = re.sub(r"(?<=\d)[\s ]+(?=\d{3}(?!\d))", "", str(raw or ""))
+    m = re.search(r"\d+(?:[.,]\d+)?", txt)
+    if not m:
+        return None, ""
+    val = float(m.group(0).replace(",", "."))
+    unit_txt = " ".join(str(x or "") for x in (sub.get("unit"), shown, sub.get("name"), raw))
+    unit_txt = unit_txt.lower().replace("ё", "е")
+    if _DENSITY_IN_NAME_RX.search(unit_txt):
+        if re.search(r"(?<![а-яa-z])кг\s*/\s*(?:м|куб)", unit_txt):
+            val /= 1000.0
+        return (round(val, 3), "") if 0.05 <= val <= 8 else (None, "")
+    if 0.05 <= val <= 8:
+        return round(val, 3), DENSITY_NO_UNIT_NOTE
+    if 50 <= val <= 8000:
+        return round(val / 1000.0, 3), DENSITY_NO_UNIT_NOTE
+    return None, ""
+
+
+# единица плотности в наименовании показателя: пробелы внутри единицы
+# допускаются («кг / м3»), слева — не буква («мкг/м3» — не плотность)
+_DENSITY_IN_NAME_RX = re.compile(
+    r"(?<![а-яa-z])(?:(?:кг|т)\s*/\s*(?:м\s*3|м³|м\^3|куб\.?\s*м?|дм\s*3|дм³)"
+    r"|г\s*/\s*(?:см\s*3|см³|см\^3))")
+
+
+def is_density_row(sub) -> bool:
+    """Строка результатов — плотность отхода (density_row_shown)."""
+    return bool(density_row_shown(sub))
+
+
+def _ratio_value(val, unit="", unit_hint: str = "") -> bool:
+    """Строка величины — кратность ПДК/ОДК, а не содержание компонента.
+
+    Слово кратности вне скобок («1,2 ПДК», «1,09 раз», «0,4 доли ПДК») —
+    кратность при любой единице строки. Кратность только в скобках («12,5
+    (0,4 ПДК)») — приписка к содержанию, если у строки (или таблицы,
+    unit_hint) есть единица состава (%, мг/кг…); без неё число не отличить от
+    кратности — не содержание. Единица состава в самой величине вне скобок
+    («12,5 мг/кг (0,4 ПДК)») — содержание (is_ratio_unit)."""
+    v = str(val or "").lower().replace("ё", "е")
+    if not is_ratio_unit(v):
+        return False
+    if _RATIO_UNIT_RX.search(_BRACKETS_RX.sub(" ", v)):
+        return True
+    own = f"{unit or ''} {unit_hint or ''}".lower().replace("ё", "е")
+    return not _COMPOSITION_UNIT_RX.search(_BRACKETS_RX.sub(" ", own))
+
+
+def foreign_units_reason(subs: list, waste_known: bool = True) -> str:
+    """Причина отказа составу с единицами среды; пусто — состав годится
+    (protocol_units_ok — то же правило).
+
+    Концентрации среды (мг/л, мг/м³, г/м³…) — отказ, когда они хотя бы у
+    половины строк с единицей. Кратность ПДК («доли ПДК», «раз») — отказ,
+    когда таких строк половина и больше; «ровно половина — не отказ» — только
+    у записи отхода (waste_known: 11-значный код ФККО или наименование отхода
+    — ai_lab_junk_reason передаёт признак записи): протокол КХА отхода-грунта
+    печатает рядом с каждой строкой «мг/кг» строку «доли ПДК» того же
+    показателя, и такой протокол — протокол отхода; строки кратности в состав
+    не идут (normalize_components). Запись без кода и наименования отхода с
+    половиной строк в долях ПДК — протокол среды (КХА почвы)."""
+    units = [str(s.get("unit") or "") for s in (subs or []) if isinstance(s, dict)]
+    units = [u for u in units if u.strip()]
+    if not units:
+        return ""
+    bad = [u for u in units if is_foreign_unit(u)]
+    has_conc = any(not is_ratio_unit(u) for u in bad)
+    half_rejects = has_conc or not waste_known
+    if len(bad) * 2 > len(units) or (half_rejects and bad and len(bad) * 2 >= len(units)):
+        ratio = sorted({u.strip() for u in bad if is_ratio_unit(u)})
+        conc = sorted({u for u in bad if not is_ratio_unit(u)})
+        parts = []
+        if conc:
+            parts.append(f"единицы {', '.join(conc)} — концентрации среды (вода/воздух), "
+                         f"а не состав отхода (КХА среды, не морфология)")
+        if ratio:
+            parts.append(f"единицы {', '.join(f'«{u}»' for u in ratio)} — кратность ПДК "
+                         f"почвы/воды, не состав отхода")
+        return "; ".join(parts)
+    return ""
 
 
 def protocol_units_ok(lab: dict) -> bool:
     """Единицы результатов протокола — состав отхода (%, мг/кг, г/кг, доли),
-    а не выбросы (мг/м³, г/с, т/год), вода (мг/дм³, мг/л), шум (дБА),
-    микробиология. Протокол без единиц считается пригодным."""
-    units = [str(s.get("unit") or "").lower().replace(" ", "")
-             for s in (lab.get("substances") or []) if isinstance(s, dict)]
-    units = [u for u in units if u]
-    if not units:
+    а не выбросы (мг/м³, г/м³, мг/нм³, г/с, т/год), вода (мг/дм³, мг/л), шум
+    (дБА), микробиология, кратность ПДК («раз»). Протокол без единиц
+    считается пригодным. Порог — тот же, что у foreign_units_reason (одно
+    правило для приёма ИИ-записи и для подбора состава паспорта)."""
+    return not foreign_units_reason((lab or {}).get("substances") or [])
+
+
+def _lab_target(lab: dict) -> str:
+    return " ".join(str(lab.get(k) or "") for k in ("object", "waste", "name"))
+
+
+def same_fkko_subgroup(a, b) -> bool:
+    """Два 11-значных кода одной подгруппы ФККО с одинаковыми агрегатным
+    состоянием и классом (знаки 1–5 и 9–11 совпадают): 7 23 101 01 39 4 ↔
+    7 23 102 02 39 4 (осадок мойки колёс, объект А). Разные коды одной
+    подгруппы при разном классе (7 33 100 01 72 4 ↔ 7 33 100 02 72 5) — нет."""
+    a, b = norm_fkko(a), norm_fkko(b)
+    if len(a) != 11 or len(b) != 11 or a == b:
+        return False
+    return a[:5] == b[:5] and a[8:] == b[8:]
+
+
+def _names_alike(target: str, name: str) -> bool:
+    """Основа наименования совпадает: как names_match протоколов либо ≥ 60 %
+    общих слов длиннее 3 букв (OCR-искажение одного-двух слов допускается)."""
+    n = (name or "").strip().lower().replace("ё", "е")
+    if not n or len(n) < 8:
+        return False
+    from ecodoc.parsers.protocol_tables import names_match
+    if names_match(target, n):
         return True
-    foreign = sum(1 for u in units if any(f in u for f in _FOREIGN_UNITS))
-    return foreign * 2 < len(units)
+    nw, tw = _words(n), _words(target)
+    if not nw or not tw:
+        return False
+    return len(nw & tw) / len(nw) >= 0.6
+
+
+def protocol_code_conflict(lab: dict, fkko, name: str = "") -> str:
+    """Код протокола, если он «мягко» совпал с кодом отхода: коды разные, но
+    одной подгруппы ФККО (same_fkko_subgroup) и основа наименования та же
+    (СР-ПАСП № 3, СР-СОСТ D4: ООС 7 23 102 02 39 4 ↔ протокол
+    7 23 101 01 39 4). Пусто — коды совпадают точно или протокол не про этот
+    отход. Такой протокол — кандидат с флагом «код в ООС ≠ код в протоколе»;
+    решать за пользователя (менять код, заводить второй отход) нельзя."""
+    if not isinstance(lab, dict):
+        return ""
+    code, tcode = norm_fkko(fkko or ""), norm_fkko(lab.get("fkko") or "")
+    if not same_fkko_subgroup(code, tcode):
+        return ""
+    return tcode if _names_alike(_lab_target(lab), name) else ""
+
+
+def _org_core_key(name) -> str:
+    """Собственное имя организации без ОПФ, кавычек, пробелов и знаков, с
+    латинскими двойниками → кириллица: «ООО «АЛЬФАСТ POV»» → «альфастроv»,
+    «ООО «Бе.тастрой»» → «бетастрой»."""
+    from ecodoc.core.sanitize_records import org_name_core
+    return _name_key(org_name_core(name)).replace(" ", "")
+
+
+def short_org_name(name) -> str:
+    """«Общество с ограниченной ответственностью «АЛЬФАСТРОЙ»» → «ООО
+    «АЛЬФАСТРОЙ»»; краткая форма — как есть (оформление normalize_org_name)."""
+    from ecodoc.core.sanitize_records import normalize_org_name, org_opf_abbr
+    s = normalize_org_name(name)
+    abbr = org_opf_abbr(s)
+    m = re.search(r"«([^»]+)»", s)
+    if abbr and m and not s.upper().startswith(abbr + " "):
+        return f"{abbr} «{m.group(1)}»"
+    return s
+
+
+def canonical_customer(name, known, min_ratio: float = 0.8) -> str:
+    """Имя заказчика протокола по словарю известных организаций: прочитанное
+    OCR «ООО «АЛЬФАСТ POV»», «ООО «АЛЬФАС 1 РОЙ»», «ООО «АЛЬФАСТЮЙ»» (пакет
+    протоколов серии M, объект А), «ООО «Бетасгрой»», «ООО «Бе.тастрой»», «ООО
+    «Бетакрой»» (пакет серии N) → имя из `known` (наша организация из карточки,
+    заказчики других записей с тем же ИНН), если совпала основа имени —
+    точно или со сходством ≥ 0,8 после замены латинских двойников и без
+    пробелов/знаков — и не расходится ОПФ (ООО ≠ ИП). Пусто — ничего
+    похожего нет (имя остаётся как прочитано; словарь ничего не выдумывает).
+    Возвращается краткая форма («ООО «…»»)."""
+    import difflib
+    from ecodoc.core.sanitize_records import org_opf_abbr
+    key = _org_core_key(name)
+    if not key or len(key) < 4:
+        return ""
+
+    def _opf(s) -> str:
+        # «ИП Фамилия» без кавычек normalize_org_name не распознаёт как ОПФ
+        return org_opf_abbr(s) or ("ИП" if re.match(r"^\s*ИП\b", str(s or ""), re.I) else "")
+
+    my_opf = _opf(name)
+    best, best_ratio = "", 0.0
+    for cand in known or []:
+        cand = str(cand or "").strip()
+        ck = _org_core_key(cand)
+        if not ck or len(ck) < 4:
+            continue
+        opf = _opf(cand)
+        if my_opf and opf and my_opf != opf:
+            continue
+        ratio = 1.0 if key == ck else difflib.SequenceMatcher(None, key, ck).ratio()
+        if ratio > best_ratio:
+            best, best_ratio = cand, ratio
+    if best and best_ratio >= min_ratio:
+        return short_org_name(best)
+    return ""
+
+
+def _customer_core_raw(name) -> str:
+    """Собственное имя организации без ОПФ и кавычек, но С латиницей, цифрами
+    и знаками внутри — для поиска OCR-признаков («АЛЬФАСТ POV», «Бе.тастрой»)."""
+    from ecodoc.core.sanitize_records import _OPF_ABBR, _OPF_FULL, normalize_org_name
+    s = normalize_org_name(name)
+    low = s.lower()
+    for key in _OPF_FULL:
+        if low.startswith(key):
+            s = s[len(key):]
+            break
+    else:
+        m = re.match(r"^(?:" + "|".join(re.escape(a) for a in _OPF_ABBR) + r"|ИП)\b", s, re.I)
+        if m:
+            s = s[m.end():]
+    return re.sub(r"\s+", " ", s).strip(" «»\"“”„,;:-")
+
+
+def _digit_ocr_sign(core: str, known) -> bool:
+    """Цифра в прочитанном имени — признак OCR, только если она стоит НА
+    МЕСТЕ БУКВЫ известного имени: «АЛЬФАС 1 РОЙ», «АЛЬФАС1 РОЙ» при
+    «АЛЬФАСТРОЙ» (1 вместо Т — выравнивание основ difflib, блок «replace»
+    цифры на буквы). Цифра, которой у известного имени нет вовсе
+    (приписана: «Зенит 3» при «Зенит»), или стоящая на месте другой цифры
+    («Строймонтаж 2» при «Строймонтаж 1», «Альфа 7»/«Альфа 1») — номер
+    фирмы, а не искажение: раньше любая цифра считалась признаком OCR, и
+    «ООО «Строймонтаж 2»» без ИНН молча становилось «нашим» «ООО
+    «Строймонтаж 1»» (ЗА-18, К4). Без известного имени — только цифра
+    внутри слова, между буквами."""
+    import difflib
+    key = _name_key(core).replace(" ", "")
+    if not re.search(r"\d", key):
+        return False
+    cands = [ck for ck in (_org_core_key(k) for k in known or []) if ck]
+    if not cands:
+        return bool(re.search(r"[а-яa-z]\d+[а-яa-z]", key))
+    for ck in cands:
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, key, ck).get_opcodes():
+            if tag == "replace" and re.search(r"\d", key[i1:i2]) \
+                    and not re.search(r"\d", ck[j1:j2]):
+                return True
+    return False
+
+
+def customer_ocr_signs(name, known=()) -> bool:
+    """Признаки OCR-искажения в прочитанном имени заказчика (основа без ОПФ):
+    латиница («АЛЬФАСТ POV»), цифра на месте буквы известного имени
+    («АЛЬФАС 1 РОЙ» — _digit_ocr_sign; «Строймонтаж 2» при «Строймонтаж 1»
+    и «Зенит 3» при «Зенит» — не признак, ЗА-18), знак внутри слова
+    («Бе.тастрой»), разрыв слова пробелом («АЛЬФА СТРОЙ») при известном
+    имени без пробела. Чистое кириллическое имя («Альфстрой»,
+    «АЛЬФАСТРОЙ-СПб», «Бетастром») признаков не несёт — это может быть
+    другая фирма (ревью C3 28.10)."""
+    core = _customer_core_raw(name)
+    if not core:
+        return False
+    if re.search(r"[A-Za-z]", core) or _digit_ocr_sign(core, known):
+        return True
+    if re.search(r"[А-Яа-яЁё][.,:;'`´][А-Яа-яЁё]", core):
+        return True
+    if " " in core:
+        for k in known or []:
+            kc = _customer_core_raw(k)
+            if kc and " " not in kc and _name_key(core).replace(" ", "") == _name_key(kc).replace(" ", ""):
+                return True
+    return False
+
+
+def customer_match(name, known) -> tuple[str, str]:
+    """Как прочитанное имя заказчика относится к известному имени (наша
+    организация из карточки): («same», имя) — та же основа (регистр, кавычки,
+    форма ОПФ, разрыв слова или точка внутри — не разница); («ocr», имя) —
+    OCR-искажение известного имени: признаки OCR (customer_ocr_signs),
+    сходство основ ≥ 0,9 и разница длин основ ≤ 2 («АЛЬФАСТ POV», «АЛЬФАС 1
+    РОЙ»); («similar», имя) — похоже (сходство ≥ 0,8), но без признаков OCR
+    либо с лишними знаками/словами («Альфстрой», «АЛЬФАСТРОЙ-СПб»,
+    «АЛЬФАСТЮЙ» без ИНН; нумерованные фирмы «Строймонтаж 2» при
+    «Строймонтаж 1», «Зенит 3» при «Зенит» — ЗА-18) — без ИНН не сливать,
+    только сомнение; («», «») — ничего похожего или ОПФ расходится (ООО ≠
+    ИП). Имя — краткая форма."""
+    import difflib
+    from ecodoc.core.sanitize_records import org_opf_abbr
+    key = _org_core_key(name)
+    if not key or len(key) < 4:
+        return "", ""
+
+    def _opf(s) -> str:
+        return org_opf_abbr(s) or ("ИП" if re.match(r"^\s*ИП\b", str(s or ""), re.I) else "")
+
+    my_opf = _opf(name)
+    best, best_key, best_ratio = "", "", 0.0
+    for cand in known or []:
+        cand = str(cand or "").strip()
+        ck = _org_core_key(cand)
+        if not ck or len(ck) < 4:
+            continue
+        opf = _opf(cand)
+        if my_opf and opf and my_opf != opf:
+            continue
+        ratio = 1.0 if key == ck else difflib.SequenceMatcher(None, key, ck).ratio()
+        if ratio > best_ratio:
+            best, best_key, best_ratio = cand, ck, ratio
+    if not best:
+        return "", ""
+    short = short_org_name(best)
+    if key == best_key:
+        return "same", short
+    if (best_ratio >= 0.9 and abs(len(key) - len(best_key)) <= 2
+            and customer_ocr_signs(name, [best])):
+        return "ocr", short
+    if best_ratio >= 0.8:
+        return "similar", short
+    return "", ""
+
+
+def customer_rank(lab: dict, org) -> int:
+    """Чей протокол: 0 — заказчик = наша организация (ИНН, иначе наименование
+    с допуском OCR «АЛЬФАСТ POV»), 1 — заказчик не прочитан либо без ИНН
+    лишь похож на нашу организацию («Альфстрой», «АЛЬФАСТРОЙ-СПб» — может
+    быть другая фирма; ревью C3 28.10: таких как «своих» не считаем, но и
+    «другим лицом» не называем — сомнение в записи), 2 — другое лицо
+    (СР-СОСТ D1: пакет лаборатории-посредника серий N «для организации А» в
+    площадке организации Б). Лаборатория-посредник в графе заказчика —
+    «другое лицо»: ИНН не наш.
+
+    Ранг 1 — не «свой» (ЗА-20, К1: протокол без заказчика или с похожим
+    именем без ИНН шёл в готовый расчёт класса/паспорт молча): потребитель,
+    печатающий протокол в документ, обязан показать сомнение —
+    customer_doubt(lab, org) даёт его текст; ранг 2 — отказ (чужой)."""
+    if not isinstance(lab, dict):
+        return 1
+    cust = str(lab.get("customer") or "").strip()
+    cinn = re.sub(r"\D", "", str(lab.get("customer_inn") or ""))
+    if not cust and not cinn:
+        return 1
+    our_inn = re.sub(r"\D", "", str(getattr(org, "inn", "") or ""))
+    if cinn and our_inn:
+        return 0 if cinn == our_inn else 2
+    if not cust:
+        return 1
+    ours = [str(getattr(org, k, "") or "") for k in ("name", "short_name")]
+    ours = [x for x in ours if _org_core_key(x)]
+    if not ours or not _org_core_key(cust):
+        return 1
+    how, _name = customer_match(cust, ours)
+    if how in ("same", "ocr"):
+        return 0
+    if how == "similar":
+        return 1
+    return 2
+
+
+# пометка номера протокола, прочитанного нечётко (ocr_no_unsure); тот же текст,
+# что development.waste_passport.UNSURE_NO_MARK (сверяет тест зоны)
+PROTOCOL_NO_UNSURE_MARK = "номер протокола прочитан нечётко — сверьте с протоколом"
+
+
+def protocol_no_marked(lab) -> str:
+    """Номер протокола записи для текста пометок и пробелов: у записи с
+    сомнением в номере (ocr_no_unsure) — номер как прочитан (protocol_no_raw,
+    иначе protocol_no) с пометкой «[номер протокола прочитан нечётко —
+    сверьте с протоколом]»: восстановленный номер не печатается (по образцу
+    tu_waste._lab_no). Без сомнения — protocol_no как есть. Пусто — номера
+    нет."""
+    if not isinstance(lab, dict):
+        return ""
+    no = str(lab.get("protocol_no") or "").strip()
+    if lab.get("ocr_no_unsure"):
+        raw = str(lab.get("protocol_no_raw") or "").strip() or no
+        return f"{raw} [{PROTOCOL_NO_UNSURE_MARK}]" if raw else ""
+    return no
+
+
+def customer_doubt(lab: dict, org, marked: bool = True) -> str:
+    """Сомнение «чей это протокол» для записи ранга 1 (customer_rank) —
+    принцип «принято + отклонено + сомнения = пришло» (ЗА-20, К1): заказчик
+    протокола не прочитан; без ИНН лишь похож на нашу организацию
+    («Альфстрой-СПб», «АЛЬФАСТЮЙ»); ИНН заказчика прочитан, а в карточке
+    организации ИНН нет. Пусто — ранг 0/2 (свой протокол / другое лицо)
+    либо карточка организации пуста (сравнивать не с чем). Текст один для
+    строки «▸» отчёта приёма и пробелов генераторов (паспорт, расчёт
+    класса, справка состава). marked=False — текст для note записи (note
+    уходит в docx пометкой неполного состава; волна ЗП-10, М9-26): у записи
+    с сомнением в номере (ocr_no_unsure) номер не печатается вовсе — ни
+    прочитанный с OCR-двойником, ни служебная пометка «[номер протокола
+    прочитан нечётко …]» (как _no_label / _scrub_raw_no protocol_tables);
+    без сомнения текст тот же, что при marked=True."""
+    if not isinstance(lab, dict) or customer_rank(lab, org) != 1:
+        return ""
+    cust = str(lab.get("customer") or "").strip()
+    cinn = re.sub(r"\D", "", str(lab.get("customer_inn") or ""))
+    our_inn = re.sub(r"\D", "", str(getattr(org, "inn", "") or ""))
+    ours = [str(getattr(org, k, "") or "") for k in ("name", "short_name")]
+    ours = [x for x in ours if _org_core_key(x)]
+    if not our_inn and not ours:
+        return ""
+    our = short_org_name(ours[0]) if ours else f"ИНН {our_inn}"
+    # номер с сомнением (ocr_no_unsure) — как прочитан, с пометкой: тот же
+    # номер, что печатает строка вокруг сомнения (восстановленный номер не
+    # печатается)
+    no = protocol_no_marked(lab) if (marked or not lab.get("ocr_no_unsure")) else ""
+    ref = f"протокола № {no}" if no else "протокола"
+    if cinn and not our_inn:
+        return (f"у заказчика {ref} ИНН {cinn}, а в карточке нашей организации ({our}) "
+                f"ИНН не указан — чей это протокол, проверьте")
+    if not cust:
+        return f"заказчик {ref} не прочитан — чей это протокол ({our}?), проверьте"
+    how, fixed = customer_match(cust, ours)
+    if how == "similar":
+        return (f"заказчик «{cust}» похож на нашу организацию ({fixed}), "
+                f"ИНН не прочитан — чей это протокол, проверьте")
+    return f"заказчик {ref} «{cust}» — чей это протокол ({our}?), проверьте"
+
+
+def customer_label(lab: dict) -> str:
+    """«ООО «Бетастрой» (ИНН 7800000000)» — для пометок о чужом протоколе."""
+    cust = str(lab.get("customer") or "").strip() if isinstance(lab, dict) else ""
+    inn = re.sub(r"\D", "", str(lab.get("customer_inn") or "")) if isinstance(lab, dict) else ""
+    if cust and inn:
+        return f"{cust} (ИНН {inn})"
+    return cust or (f"ИНН {inn}" if inn else "")
+
+
+# ──────────────── аттестат лаборатории, способ определения по МИ ────────────────
+
+_ATT_FULL = re.compile(r"^№ (?:РОСС RU\.0001\.(?:\d{2}[А-Я]{2}\d{2}|\d{6})|RA\.RU\.(?:\d{2}[А-Я]{2}\d{2}|\d{6}))$")
+
+
+def lab_key(lab_name) -> str:
+    """Ключ лаборатории по имени: «ИЦ ООО «АЛЬФА»» ≡ «Испытательный Центр ООО
+    "АЛЬФА"» — самое длинное слово заглавными/в кавычках, иначе первое слово
+    длиннее 3 букв; пусто — нет имени."""
+    s = str(lab_name or "")
+    m = re.findall(r"[«\"“]([^»\"”]{2,120})[»\"”]", s)     # имя до 120 знаков (PROT9-8)
+    if m:
+        return _name_key(m[-1]).replace(" ", "")
+    words = [w for w in re.findall(r"[А-Яа-яЁёA-Za-z]{3,}", s)
+             if w.lower() not in ("ооо", "зао", "оао", "ао", "центр", "лаборатория",
+                                  "испытательный", "испытательная")]
+    return _name_key(words[0]).replace(" ", "") if words else ""
+
+
+def attestation_complete(att) -> bool:
+    """Аттестат прочитан целиком по маске («№ РОСС RU.0001.NNXXNN»)."""
+    return bool(_ATT_FULL.match(str(att or "").strip()))
+
+
+ATTESTATION_PARTIAL = "аттестат лаборатории прочитан не полностью"
+
+
+def attestation_gap(att, lab_results: list | None = None, lab: str = "") -> str:
+    """Строка пробела для неполного номера аттестата (общий помощник паспорта
+    и справки о составе, волна ЗП-10): att — номер, который печатает
+    документ; при переданных lab_results сначала берётся самый полный номер
+    той же лаборатории (best_attestation). Номер непуст и не полный по маске
+    (attestation_complete) — «аттестат лаборатории прочитан не полностью:
+    «…» — сверьте с протоколом»; полный или пустой — пусто (пустой аттестат —
+    отдельный пробел вызывающего: «не указан — впишите»)."""
+    shown = str(att or "").strip()
+    if lab_results is not None:
+        shown = best_attestation(lab_results, lab, shown) or shown
+    if not shown or attestation_complete(shown):
+        return ""
+    return f"{ATTESTATION_PARTIAL}: «{shown}» — сверьте с протоколом"
+
+
+def norm_attestation(raw, lab: str = "") -> str:
+    """Аттестат по маске РОСС RU.0001.NNXXNN с правкой OCR по маске (С→0 на
+    месте цифры, латиница в буквах); обрезанный номер — как прочитан —
+    обёртка над protocol_tables.norm_attestation (СР-ПАСП № 13, СР-СОСТ D12)."""
+    from ecodoc.parsers.protocol_tables import norm_attestation as _na
+    return _na(str(raw or ""), lab or "")
+
+
+def best_attestation(lab_results: list, lab: str, own: str = "") -> str:
+    """Самый полный номер аттестата одной лаборатории по всем записям
+    протоколов (СР-ПАСП № 13: «№ РОСС RU.0001.NN» и «…NNАУNС» на разных
+    листах одной сшивки лаборатории Л). own — значение из выбранной записи; оно
+    главнее, если уже полное. Пусто — ничего не прочитано."""
+    own_n = norm_attestation(own, lab) if own else ""
+    if attestation_complete(own_n):
+        return own_n
+    key = lab_key(lab)
+    if not key:
+        # лаборатория не названа — по чужим записям аттестат не ищется: иначе
+        # ручной протокол без лаборатории получал бы номер лаборатории Л из соседних
+        # записей (ревью зоны P № 4: выдуманный реквизит в официальном документе)
+        return own_n
+    cands: list[str] = []
+    for l in lab_results or []:
+        if not isinstance(l, dict) or not l.get("lab_attestation"):
+            continue
+        if lab_key(l.get("lab")) != key:
+            continue
+        cands.append(norm_attestation(l.get("lab_attestation"), str(l.get("lab") or "")))
+    full = [c for c in cands if attestation_complete(c)]
+    if full:
+        # самый частый из полных
+        return max(set(full), key=lambda c: (full.count(c), len(c)))
+    if own_n:
+        return own_n
+    return max(cands, key=len) if cands else ""
+
+
+_MI_MORPH = re.compile(r"М\s*-\s*27\s*-\s*20\d\d|морфолог", re.I)
+_MI_KHA = re.compile(r"ПНД\s*Ф|ФР\.1\.|РД\s*52|ГОСТ|хим", re.I)
+
+
+def analysis_kind_by_mi(method_doc, substances=None) -> str:
+    """Вид анализа по методикам измерений протокола (СР-ПАСП № 9, СР-СОСТ
+    D8): «morph» — только М-27-2023 (морфологический состав), «kha» — только
+    ПНД Ф / ГОСТ и т. п. (количественный химический анализ), «both» — обе
+    методики (осадок: М-27-2023 + ПНД Ф 16.1:2.2:2.3:3.58-08), «» — МИ не
+    прочитана. substances — строки протокола с собственной графой «mi»."""
+    texts = [str(method_doc or "")]
+    for s in substances or []:
+        if isinstance(s, dict):
+            texts.append(str(s.get("mi") or s.get("method_doc") or ""))
+    joined = " ; ".join(t for t in texts if t.strip())
+    if not joined.strip():
+        return ""
+    morph = bool(_MI_MORPH.search(joined))
+    kha = bool(_MI_KHA.search(joined))
+    if morph and kha:
+        return "both"
+    if morph:
+        return "morph"
+    if kha:
+        return "kha"
+    return ""
+
+
+def catalog_name(fkko) -> str:
+    """Наименование вида отхода по каталогу ФККО (пусто — кода в каталоге нет)."""
+    from ecodoc.core import fkko as _fkko
+    rec = _fkko.codes().get(norm_fkko(fkko or ""))
+    return str(rec.get("name") or "") if isinstance(rec, dict) else ""
 
 
 def protocol_matches_waste(lab: dict, fkko, name: str = "",
-                           kinds: tuple | None = None) -> bool:
+                           kinds: tuple | None = None, soft: bool = True) -> bool:
     """Это протокол СОСТАВА именно этого отхода: вид исследования — КХА /
     морфологический / компонентный состав, а объект — сам отход (совпадает
     код ФККО или наименование целиком либо по основе слов). Протоколы
-    воздуха/воды/почвы с похожим обрывком имени — не подходят."""
+    воздуха/воды/почвы с похожим обрывком имени — не подходят.
+
+    soft=True — «мягкое» совпадение кодов одной подгруппы ФККО с той же
+    основой наименования тоже принимается (protocol_code_conflict даёт код
+    протокола для пометки о конфликте); soft=False — только точный код."""
     if not isinstance(lab, dict):
         return False
     kind = str(lab.get("kind") or "").lower()
@@ -583,12 +1925,14 @@ def protocol_matches_waste(lab: dict, fkko, name: str = "",
         return False
     code = norm_fkko(fkko or "")
     tcode = norm_fkko(lab.get("fkko") or "")
-    target = " ".join(str(lab.get(k) or "") for k in ("object", "waste", "name"))
+    target = _lab_target(lab)
     tlow = target.lower().replace("ё", "е")
     if code and tcode == code:
         return True
     if code and tcode and len(code) == 11 and len(tcode) == 11:
-        return False                # у протокола свой код — и он другой
+        # у протокола свой код — и он другой; коды одной подгруппы с той же
+        # основой имени — кандидат с флагом (СР-ПАСП № 3)
+        return bool(soft and protocol_code_conflict(lab, code, name))
     if code and len(code) == 11 and re.sub(r"\D", "", target).find(code) >= 0:
         return True
     n = (name or "").strip().lower().replace("ё", "е")

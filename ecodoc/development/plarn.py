@@ -86,11 +86,11 @@
 from __future__ import annotations
 
 import re
-from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 from ecodoc.core.models import Issue, ReportContext
+from ecodoc.core.site_profile import document_site
 
 TITLE = "План предупреждения и ликвидации разливов нефти и нефтепродуктов"
 
@@ -190,9 +190,13 @@ SECTIONS: list[tuple[str, str, str]] = [
 ]
 
 # ── пометки «[требуется: …]» — единый текст для документа и gaps() ────────
-REQ_TANKS = ("перечень ёмкостей/резервуаров с нефтепродуктами — вкладка "
-             "данных, extra['plarn']['tanks'] (наименование, объём м³, "
-             "нефтепродукт)")
+from ecodoc.core import places as _places  # noqa: E402
+# место ввода — словами окна (core/places.json_place; ключ базы в тексты для
+# пользователя не печатается — ЗП-10, М9-68)
+REQ_TANKS = ("перечень ёмкостей/резервуаров с нефтепродуктами (наименование, "
+             "объём м³, нефтепродукт) — " + _places.json_place(
+                 "ПЛАРН: ёмкости",
+                 '"plarn": {"tanks": [{"name": "…", "volume_m3": …, "product": "…"}]}'))
 REQ_DENSITY = ("плотность (density, т/м³) или масса (mass_t) нефтепродукта "
                "наибольшей ёмкости — без неё максимальный расчётный объём "
                "разлива не переводится в тонны и не сравнивается с порогом "
@@ -205,18 +209,25 @@ REQ_FORCES = ("расчётное время ликвидации разлива
               "сил и средств — подтверждается собственным или привлекаемым "
               "АСФ")
 REQ_ASF = ("собственное аттестованное АСФ или договор с профессиональным "
-           "АСФ (ст. 46 ФЗ-7) — extra['plarn']['asf'] (наименование, "
-           "договор, дата)")
+           "АСФ (ст. 46 ФЗ-7; наименование, договор, дата) — " + _places.json_place(
+               "ПЛАРН: аварийно-спасательное формирование", '"plarn": {"asf": {"name": "…", "contract": "…", "certificate": "…"}}'))
 REQ_FINANCE = ("финансовое обеспечение мероприятий плана: банковская "
                "гарантия, договор страхования или резервный фонд "
-               "(ст. 46 ФЗ-7) — extra['plarn']['finance']")
+               "(ст. 46 ФЗ-7) — " + _places.json_place(
+                   "ПЛАРН: финансовое обеспечение", '"plarn": {"finance": "…"}'))
 REQ_NOTIFY = ("телефоны оповещения (ЕДДС, ЦУКС ГУ МЧС, Росприроднадзор, "
-              "орган субъекта РФ, ОМСУ) — extra['plarn']['notify']")
+              "орган субъекта РФ, ОМСУ) — " + _places.json_place(
+                  "ПЛАРН: телефоны оповещения", '"plarn": {"notify": "…"}'))
 REQ_SORBENT = ("вид применяемого сорбента (пп. «л» п. 5 Правил в ред. "
-               "ПП № 684) — extra['plarn']['sorbent']")
+               "ПП № 684) — " + _places.json_place(
+                   "ПЛАРН: сорбент", '"plarn": {"sorbent": "…"}'))
 REQ_TRANSPORTER = ("подрядная организация по транспортировке отходов "
                    "ликвидации разлива и реквизиты её лицензии (п. 6 "
-                   "Правил) — extra['plarn']['waste_transporter']")
+                   "Правил) — " + _places.json_place(
+                       "ПЛАРН: перевозчик отходов", '"plarn": {"waste_transporter": {"name": "…", "license": "…"}}'))
+
+# где печатается ФИО подписанта — для пробела о падеже (core/approver.head_fio)
+FIO_WHERE = "в грифе и подписи ПЛАРН"
 
 APPROVAL_NOTE = ("план направляется на согласование в территориальный орган "
                  "Росприроднадзора по месту нахождения объекта с максимальным "
@@ -311,12 +322,9 @@ def _dec(value) -> Decimal | None:
 
 
 def _num(value) -> str:
-    if value in (None, ""):
-        return "—"
-    d = _dec(value)
-    if d is None:
-        return str(value)
-    return f"{d.normalize():f}"
+    """Число для документа — с запятой (core/docx_base.num, Ф1); пусто — «—»."""
+    from ecodoc.core import docx_base
+    return docx_base.num(value, empty="—")
 
 
 def _data(ctx: ReportContext) -> dict:
@@ -439,8 +447,29 @@ def gaps(ctx: ReportContext) -> list[str]:
     data = _data(ctx)
     if not (org.name or org.short_name):
         out.append("не заполнено наименование эксплуатирующей организации")
+    # ЗБ-59: должность в грифе и подписи — по данным; неизвестна — «Руководитель»
+    from ecodoc.core import org_guard
+    title_gap = org_guard.head_title_gap(ctx)
+    from ecodoc.core import approver as _approver
+    if title_gap and not _approver.is_set(ctx):
+        out.append(title_gap + " — в грифе и подписи «Руководитель»")
+    out += _approver.approver_gaps(ctx)          # подписант грифа (extra.approver)
+    # ФИО в родительном падеже — в грифе и подписи краткая форма, здесь — почему
+    fio_printed, case_gap = _approver.head_fio(ctx, FIO_WHERE)
+    if case_gap:
+        out.append(case_gap)
+    if not fio_printed and not _approver.is_set(ctx):
+        # ФИО нет или в карточке заглушка («не указано», «[Ф.И.О.]», «—» —
+        # head_fio даёт пусто): гриф и подпись — строка для подписи от руки
+        # (у подписанта филиала без ФИО пробел даёт approver_gaps)
+        out.append("не указано ФИО руководителя (подписанта) — гриф и подпись без "
+                   "расшифровки; впишите ФИО в карточку организации (вкладка ОРГАНИЗАЦИЯ)")
+    _, address, site_notes = document_site(ctx)
+    out.extend(site_notes)
     if not ctx.objects:
         out.append("не заведён объект: нет адреса и кода НВОС")
+    elif not address:
+        out.append("не указан адрес площадки")
     ts = tanks(ctx)
     if not ts:
         out.append(f"требуется: {REQ_TANKS}")
@@ -488,30 +517,52 @@ def validate(ctx: ReportContext) -> list[Issue]:
     return issues
 
 
-def generate(ctx: ReportContext, out_path: str | Path) -> Path:
-    """Собрать ПЛАРН (.docx): состав по п. 5 Правил № 2451, данные из базы."""
-    from docx import Document
+def generate(ctx: ReportContext, out_path: str | Path,
+             draft: bool | None = None) -> Path:
+    """Собрать ПЛАРН (.docx) на А4: состав по п. 5 Правил № 2451, данные из
+    базы. draft=None → extra['plarn']['draft'] (по умолчанию False): пометки
+    «[требуется: …]» — только в черновике, в чистовике на их месте прочерк,
+    перечень пропусков — gaps(ctx) (Ф1)."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH as AL
-    from docx.shared import Cm, Pt
+    from docx.shared import Pt
+
+    from ecodoc.core import docx_base
 
     org = ctx.organization
-    obj = ctx.objects[0] if ctx.objects else None
+    obj, address, site_notes = document_site(ctx)
     data = _data(ctx)
     ts = tanks(ctx)
     spill = max_spill(ctx)
     required, reason = plan_required(ctx)
     on_water = bool(data.get("on_water"))
-    year = ctx.period.year or date.today().year
+    from ecodoc.core.refdata import today
+    year = ctx.period.year or today().year         # «сегодня» программы (refdata.today)
+    draft = docx_base.draft_flag(ctx, "plarn", draft)
 
-    doc = Document()
-    style = doc.styles["Normal"]
-    style.font.name = "Times New Roman"
-    style.font.size = Pt(12)
-    for s in doc.sections:
-        s.left_margin, s.right_margin = Cm(3), Cm(1.5)
-        s.top_margin, s.bottom_margin = Cm(2), Cm(2)
+    doc = docx_base.new_document(margins=(3, 1.5, 2, 2))
 
     # ── титул ────────────────────────────────────────────────────────────
+    # ЗБ-59: должность — по данным (org_guard.head_title_for), а не
+    # director_position напрямую: у ИП «Индивидуальный предприниматель» без
+    # дубля наименования (было «Генеральный директор ИП Петров П.П.»), ФИО —
+    # head_fio (у ИП без руководителя — из наименования)
+    from ecodoc.core import approver as _approver
+    from ecodoc.core import org_guard
+    # ФИО подписанта — одно правило падежа (core/approver.head_fio): карточка
+    # в родительном падеже («Петрова Ивана Сергеевича») — краткая форма в
+    # именительном («Петров И.С.»), пробел о падеже — в gaps(); при заданном
+    # extra.approver — его ФИО
+    head_fio = _approver.head_fio(ctx, FIO_WHERE)[0]
+    # подписант филиала / подразделения (extra.approver):
+    # должность построчно и ФИО, как введены; без него — руководитель юрлица
+    ap = _approver.approver(ctx)
+    if ap is not None:
+        sign_block = ("\n".join(ap["lines"] or ["[требуется: должность подписанта]"]) + "\n"
+                      + (f"{ap['basis_line']}\n" if ap["basis_line"] else "")
+                      + f"____________ {head_fio or '[ФИО]'}\n")
+    else:
+        sign_block = (f"{org_guard.signer_line(ctx, full_name=True)}\n"
+                      f"____________ {head_fio or '[ФИО]'}\n")
     grif = doc.add_paragraph()
     grif.alignment = AL.RIGHT
     grif.add_run(
@@ -519,10 +570,8 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
         "(п. 3.1 Правил № 2451)\n"
         "[требуется: реквизиты согласования]\n\n"
         "УТВЕРЖДАЮ\n"
-        f"{org.director_position or 'Руководитель'} "
-        f"{org.name or org.short_name or ''}\n"
-        f"____________ {org.director_name or '[ФИО]'}\n"
-        f"«___» __________ {year} г.")
+        + sign_block
+        + f"«___» __________ {year} г.")
     doc.add_paragraph()
     h = doc.add_paragraph()
     h.alignment = AL.CENTER
@@ -534,7 +583,7 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
     sub.add_run(
         f"{org.name or org.short_name or '[требуется: организация]'}\n"
         f"Объект: {(obj.name or obj.code) if obj else '[требуется: объект]'}\n"
-        f"Адрес: {obj.address if obj and obj.address else '[требуется: адрес]'}\n"
+        f"Адрес: {address or '[требуется: адрес]'}\n"
         f"{year} г.")
     doc.add_paragraph()
     base = doc.add_paragraph()
@@ -572,7 +621,7 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
                 doc.add_paragraph(
                     f"Объект: {obj.name or '—'}, код объекта НВОС "
                     f"{obj.code or '—'}, категория {obj.category or '—'}, "
-                    f"адрес: {obj.address or '[требуется]'}.")
+                    f"адрес: {address or '[требуется]'}.")
             ops = data.get("operations") or []
             if ops:
                 doc.add_paragraph("Основные операции с нефтью и "
@@ -735,7 +784,7 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
                 "и (или) нефтепродуктами при ликвидации разлива:")
             _table(doc, ["№", "Наименование отхода", "Код ФККО", "Класс",
                          "Откуда запись"],
-                   [[str(i), r["name"], r["fkko"] or "—",
+                   [[str(i), r["name"], docx_base.fkko_fmt(r["fkko"]) or "—",
                      str(r["hazard"] or "—"), r["source"]]
                     for i, r in enumerate(rows, start=1)])
             doc.add_paragraph(
@@ -825,14 +874,23 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
                 "Правила № 2451 действуют до 01.09.2032 (в ред. ПП от "
                 "02.06.2026 № 684).")
 
+    # итоговая подпись — тот же подписант, что в грифе (core/approver.signer):
+    # при extra.approver — его должность и ФИО, руководитель юрлица с ним не
+    # смешивается; пустое ФИО — пометка (в чистовике — пусто, пробел в gaps)
+    s = _approver.signer(ctx, [org_guard.head_title_for(ctx) or "Руководитель"], head_fio)
+    title = " ".join(s["lines"]) or "[требуется: должность подписанта]"
     doc.add_paragraph()
     sign = doc.add_paragraph()
-    sign.add_run(f"{org.director_position or 'Руководитель'}\t\t"
-                 f"_____________\t{org.director_name or ''}")
+    sign.add_run(f"{title}\t\t_____________\t{head_fio or '[ФИО]'}")
 
+    docx_base.strip_marks(doc, draft)          # чистовик — без «[требуется…]»
     out = Path(out_path)
+    if site_notes and not draft and not out.name.startswith(docx_base.DRAFT_PREFIX):
+        out = out.with_name(docx_base.DRAFT_PREFIX + out.name)
     out.parent.mkdir(parents=True, exist_ok=True)
     doc.save(out)
+    if site_notes and not draft:
+        docx_base.stamp_draft(out, " ".join(site_notes))
     return out
 
 

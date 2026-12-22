@@ -25,7 +25,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from ecodoc.core import fkko as _fkko
-from ecodoc.core.waste_agg import norm_fkko, parse_period
+from ecodoc.core.waste_agg import (act_in_period, act_period, carrier_duplicates, carrier_rule,
+                                   norm_fkko, period_label)
 from ecodoc.intake import candidates, classify, sources
 
 # группы источников в выдаче
@@ -98,6 +99,17 @@ class _Row:
         self.has_biotest = False
         self.composition_kinds: set[str] = set()   # откуда пришёл состав
         self.composition_files: set[str] = set()
+        # коды ФККО протоколов того же отхода (та же группа — 5 первых знаков —
+        # и наименование), не равные коду в ООС/базе — на объекте: 7 23 102 02
+        # 39 4 (ООС) ↔ 7 23 101 01 39 4 (протокол)
+        self.code_conflicts: dict[str, str] = {}   # код протокола → файл
+        # акты-двойники перевозчика отчётного года, не вошедшие в факт:
+        # (масса, получатель, период, получатель парного акта полигона)
+        self.carrier_twins: list[tuple] = []
+        # объём актов отчётного года без массы (только м³) — в факт не вошёл
+        self.m3_only = Decimal("0")
+        # из них — объём актов без даты и без года (отнесены к отчётному году)
+        self.m3_only_np = Decimal("0")
 
     def src(self, kind: str) -> dict:
         return self.sources.setdefault(kind, {
@@ -143,19 +155,53 @@ def _rows_from_ctx(ctx, site_dir, rows: dict[str, _Row], kind_cache: dict):
         r.name = r.name or (w.name or "")
         r.hazard_class = r.hazard_class or _int_class(w.hazard_class)
 
-    # акты: наименования, классы, факт за год
+    # акты: наименования, классы, факт за год. Акт-двойник перевозчика (без
+    # конечного вида обращения, совпадает по коду, массе и периоду с актом
+    # полигона — waste_agg.carrier_duplicates) при правиле базы «skip» в факт
+    # не идёт (та же масса дважды давала ложное «факт превышает норматив»);
+    # его масса — в carrier_skipped_t источника «act», сам акт — сомнением в
+    # замечаниях строки (_Row.carrier_twins).
+    # Акты отчётного года — тем же отбором, что движение отходов и факт
+    # перечня (waste_agg.act_in_period): акт без даты и без года — акт
+    # отчётного года (было: a_year == year — такой акт в факт сверки не
+    # входил, и превышение норматива, видное в движении, сверка не называла);
+    # его масса — ещё и в no_period_t источника «act» (сомнение в замечании).
+    # Акт только в м³ (масса не указана) в факт по массе не входит — его объём
+    # в _Row.m3_only (сомнение в замечаниях: масса по плотности ООС)
     year = int(getattr(ctx.period, "year", 0) or 0)
+    dups = carrier_duplicates(ctx.waste_acts) if carrier_rule(ctx) != "sum" else {}
     fact: dict[str, Decimal] = {}
+    skipped: dict[str, Decimal] = {}
+    no_period: dict[str, Decimal] = {}
     for a in ctx.waste_acts:
         r = row(a.fkko_code)
         if r is None:
             continue
         r.note("act", name=a.name, hazard=a.hazard_class, raw_kind="act")
-        a_year = int(getattr(a, "year", 0) or 0) or parse_period(a.date)[0]
-        if not year or a_year == year:
-            fact[r.fkko] = fact.get(r.fkko, Decimal("0")) + (_dec(a.mass) or Decimal("0"))
+        if not act_in_period(a, year or None):
+            continue
+        mass = _dec(a.mass) or Decimal("0")
+        twin = dups.get(id(a))
+        if twin is not None:
+            skipped[r.fkko] = skipped.get(r.fkko, Decimal("0")) + mass
+            r.carrier_twins.append((mass, (a.receiver or "").strip(), period_label(a),
+                                    (twin.receiver or "").strip()))
+            continue
+        fact[r.fkko] = fact.get(r.fkko, Decimal("0")) + mass
+        if year and act_period(a)[0] == 0:
+            no_period[r.fkko] = no_period.get(r.fkko, Decimal("0")) + mass
+        vol = _dec(a.volume_m3) or Decimal("0")
+        if vol > 0 and not mass:
+            r.m3_only += vol
+            if year and act_period(a)[0] == 0:
+                r.m3_only_np += vol
     for code, m in fact.items():
         rows[code].src("act")["fact_t"] = m
+    for code, m in skipped.items():
+        rows[code].src("act")["carrier_skipped_t"] = m
+    for code, m in no_period.items():
+        if m:
+            rows[code].src("act")["no_period_t"] = m
     extra = ctx.extra if isinstance(ctx.extra, dict) else {}
     for d in extra.get("disposal_acts") or []:
         if not isinstance(d, dict):
@@ -201,6 +247,19 @@ def _rows_from_ctx(ctx, site_dir, rows: dict[str, _Row], kind_cache: dict):
                 names.discard("")
                 if any(n[:40] in t or t[:40] in n for n in names if len(n) > 8):
                     hits.append(r)
+        if len(tcode) == 11 and tcode not in rows:
+            # код протокола ≠ коду в ООС/базе при той же группе ФККО (5 первых
+            # знаков: 7 23 101 01 39 4 ↔ 7 23 102 02 39 4) и совпадающем
+            # наименовании — тот же отход, конфликт кодов
+            from ecodoc.parsers.protocol_tables import names_match
+            for r in rows.values():
+                if r.fkko[:5] != tcode[:5] or r.fkko == tcode:
+                    continue
+                names = {r.name} | {n for s in r.sources.values() for n in s["names"]}
+                if any(names_match(n, target) for n in names if n):
+                    r.code_conflicts[tcode] = _file_of(lab.get("_src"))
+                    if r not in hits:
+                        hits.append(r)
         for r in hits:
             r.note("protocol", file=_file_of(lab.get("_src")), raw_kind="protocol_kha")
             if "биотест" in kind:
@@ -306,14 +365,57 @@ def _issues(r: _Row, any_project: bool) -> list[str]:
     norm = next((s["norm_t"] for k in _PROJECT
                  for s in [r.sources.get(k)] if s and s["norm_t"] is not None), None)
     fact = act["fact_t"] if act else None
-    if norm is not None and fact is not None and norm > 0 and fact > norm * OVERRUN:
-        out.append(f"факт по актам {fact.normalize()} т превышает норматив "
-                   f"ООС/ПНООЛР {norm.normalize()} т более чем на 10 %")
+    np_t = (act or {}).get("no_period_t")
+    over = bool(norm is not None and fact is not None and norm > 0 and fact > norm * OVERRUN)
+    if over:
+        # акты без даты отнесены к отчётному году (как в движении) — сомнение
+        out.append(f"факт по актам {fmt_t(fact)} т превышает норматив "
+                   f"ООС/ПНООЛР {fmt_t(norm)} т более чем на 10 %"
+                   + (f" (в т. ч. {fmt_t(np_t)} т по актам без даты — отнесены к "
+                      "отчётному году)" if np_t else ""))
+    # (д1) акты только в м³ (масса не указана): в факт по массе не вошли —
+    # сомнение с массой по плотности ООС (м³ × ρ ООС, как остаток матрицы
+    # периодов); без плотности ООС — только объём
+    if r.m3_only > 0:
+        rho = None
+        for s in proj.values():
+            if s["density"] and s["density"] > 0:
+                rho = s["density"]
+            elif s["norm_t"] and s["volume_m3"] and s["norm_t"] > 0 and s["volume_m3"] > 0:
+                rho = s["norm_t"] / s["volume_m3"]
+            if rho:
+                break
+        # из них акты без даты (отнесены к отчётному году) — названы, как
+        # и в замечании о превышении (матрица периодов — no_period_t остатка)
+        np_m3 = (f", в т. ч. {fmt_t(r.m3_only_np)} м³ по актам без даты"
+                 if r.m3_only_np > 0 else "")
+        txt = f"акты без массы ({fmt_t(r.m3_only)} м³{np_m3}) в факт по актам не вошли"
+        if rho:
+            est = (r.m3_only * rho).quantize(Decimal("0.001"))
+            txt += f"; по плотности ООС это {fmt_t(est)} т"
+            total = (fact or Decimal("0")) + est
+            if norm is not None and norm > 0 and not over and total > norm * OVERRUN:
+                txt += (f" — с ними факт {fmt_t(total)} т превышает норматив ООС/ПНООЛР "
+                        f"{fmt_t(norm)} т более чем на 10 %")
+        out.append(txt)
+    # (д2) акт-двойник перевозчика (waste_agg.carrier_duplicates) в факт не
+    # включён — сомнение, чтобы масса не пропадала молча
+    for mass, recv, per, twin in r.carrier_twins:
+        out.append(f"акт {per} «{recv or 'получатель не указан'}», {fmt_t(mass)} т совпадает "
+                   f"по коду, массе и периоду с актом полигона «{twin or 'получатель не указан'}» "
+                   "— возможно, акт перевозчика, в факт не включён; если это отдельная "
+                   "передача — укажите вид обращения в акте (или правило «sum» для актов "
+                   "перевозчика базы)")
     # (е) для I–IV класса нет паспорта
     has_passport = "passport" in r.raw_kinds or bool(r.sources.get("passport", {}).get("files")) \
         or "passport" in r.sources
     if 1 <= r.hazard_class <= 4 and not has_passport:
         out.append(f"класс {_fkko.roman(r.hazard_class)} — паспорта отхода нет")
+    # (г2) код ФККО в протоколе отличается от кода в ООС/базе
+    for code, file in sorted(r.code_conflicts.items()):
+        out.append(f"код в протоколе {_fkko.fmt(code)} ({file or 'протокол'}) ≠ код в "
+                   f"ООС/базе {_fkko.fmt(r.fkko)} — уточните код ФККО, иначе состав "
+                   f"к отходу не привяжется")
     # (ж) для паспорта нет протокола; для V класса — нет биотеста
     has_protocol = "protocol" in r.sources
     if has_passport and not has_protocol:
@@ -327,6 +429,105 @@ def _issues(r: _Row, any_project: bool) -> list[str]:
         files = ", ".join(sorted(r.composition_files)) or "неизвестный документ"
         out.append(f"состав отхода взят не из ООС/протокола ({files})")
     return out
+
+
+def _stems(name: str) -> set[str]:
+    """Основы значимых слов наименования (первые 5 букв слов длиннее 4)."""
+    return {w[:5] for w in re.findall(r"[а-яё]{5,}", _norm_name(name)) if w not in _STOP_WORDS}
+
+
+_STOP_WORDS = frozenset({"отходы", "отход", "отходов", "проведении", "работ", "работах",
+                         "прочие", "прочих", "незагрязненные", "незагрязненный", "практически",
+                         "неопасные", "содержащие", "материалов", "изделий"})
+
+
+def _stems4(name: str) -> set[str]:
+    """Основы по 4 буквы (слова длиннее 4): «грунта»/«грунт» → «грун»,
+    «земляных»/«землеройных» → «земл» — две общие основы у пары грунта
+    «акт ↔ ООС»."""
+    return {w[:4] for w in re.findall(r"[а-яё]{5,}", _norm_name(name)) if w not in _STOP_WORDS}
+
+
+def _alike(a: "_Row", o: "_Row") -> bool:
+    """Похожи по коду (первые 6 знаков — группа) или по имени (≥ 2 общих
+    основ, не только «грунт»; имена из источников строки ООС тоже годятся)."""
+    if a.fkko[:6] == o.fkko[:6]:
+        return True
+    sa = _stems4(a.name)
+    names = [o.name] + [n for s in o.sources.values() for n in s["names"]]
+    return any(len(sa & _stems4(n)) >= 2 for n in names)
+
+
+def _cross_candidates(rows: dict[str, "_Row"]) -> list[tuple["_Row", "_Row"]]:
+    """Единственные в подтипе ФККО пары «строка только по актам ↔ строка
+    только по ООС/ПНООЛР» с похожим именем/кодом — без учёта класса."""
+    act_only, oos_only = [], []
+    for r in rows.values():
+        if len(r.fkko) != 11:
+            continue                        # обрывок кода («8111112495») — не кандидат в пару
+        has_act = "act" in r.sources
+        in_oos = any(k in r.sources for k in _PROJECT)
+        if has_act and not in_oos:
+            act_only.append(r)
+        elif in_oos and not has_act:
+            oos_only.append(r)
+    out = []
+    for a in act_only:
+        cands = [o for o in oos_only if o.fkko[:3] == a.fkko[:3] and _alike(a, o)]
+        if len(cands) != 1:
+            continue
+        o = cands[0]
+        # и у строки ООС этот акт — единственный кандидат в подтипе
+        back = [x for x in act_only if x.fkko[:3] == o.fkko[:3] and _alike(x, o)]
+        if len(back) == 1:
+            out.append((a, o))
+    return out
+
+
+def cross_class_doubts(rows: dict[str, "_Row"]) -> list[dict]:
+    """Похожая пара акт ↔ ООС, но класс опасности (11-й знак) разный: это
+    НЕ тот же отход (К4 из РЕВЬЮ_OPUS §4 — подбор кода по части имени
+    запрещён), а сомнение «уточните код» без снятия «в ООС не предусмотрен».
+    Акт IV класса «отходы грунта … малоопасные» 8 11 111 11 49 4 против
+    норматива V класса 8 11 100 01 49 5 → сомнение, не пара."""
+    return [{"act": a.fkko, "oos": o.fkko, "act_name": a.name, "oos_name": o.name,
+             "act_class": a.fkko[-1], "oos_class": o.fkko[-1]}
+            for a, o in _cross_candidates(rows) if a.fkko[-1] != o.fkko[-1]]
+
+
+def cross_code_pairs(rows: dict[str, "_Row"]) -> list[dict]:
+    """Акт под одним кодом, норматив ООС под другим — тот же отход?
+
+    На объекте А акт грунта N т выписан на 8 11 111 12 49 5, а ООС
+    нормирует грунт X т как 8 11 100 01 49 5 — по кодам это разные строки,
+    и «факт > норматива» молчал. Пара находится
+    детерминированно: строка только по актам и строка только по ООС/ПНООЛР
+    из одного подтипа ФККО (первые 3 знака), ОДИН класс опасности (11-й
+    знак), совпадение группы (первые 6 знаков) либо ≥ 2 общих основ
+    наименований («грунт» + «земл»), и такая пара в подтипе единственная
+    (иначе ничего не угадываем). → [{act, oos, fact_t, norm_t, act_files,
+    oos_files, over}]."""
+    out: list[dict] = []
+    for a, o in _cross_candidates(rows):
+        if a.fkko[-1] != o.fkko[-1]:
+            continue                        # другой класс — не пара (cross_class_doubts)
+        fact = a.sources["act"].get("fact_t")
+        norm = next((o.sources[k]["norm_t"] for k in _PROJECT
+                     if k in o.sources and o.sources[k]["norm_t"] is not None), None)
+        out.append({"act": a.fkko, "oos": o.fkko, "fact_t": fact, "norm_t": norm,
+                    "act_name": a.name, "oos_name": o.name,
+                    "act_files": sorted(a.sources["act"]["files"]),
+                    "oos_files": sorted(set().union(*[o.sources[k]["files"] for k in _PROJECT
+                                                      if k in o.sources])),
+                    "over": bool(fact is not None and norm is not None and norm > 0
+                                 and fact > norm * OVERRUN)})
+    return out
+
+
+def fmt_t(v: Decimal) -> str:
+    """Масса для текста замечания: без хвостовых нулей и без экспоненты
+    (Decimal('350.00').normalize() печатается как «3.5E+2»; здесь — «350»)."""
+    return format(v.normalize(), "f")
 
 
 def build(ctx, site_dir: str | Path | None) -> dict:
@@ -349,11 +550,43 @@ def build(ctx, site_dir: str | Path | None) -> dict:
     oos_only = acts_only = 0
     from ecodoc.core.waste_exclude import excluded_codes
     skip = excluded_codes(ctx)
+    # (д2) акт и норматив ООС под разными кодами одного подтипа (П14)
+    pairs = cross_code_pairs(rows)
+    cross_by_code: dict[str, list[str]] = {}
+    for p in pairs:
+        fact = f"{fmt_t(p['fact_t'])} т" if p["fact_t"] is not None else "масса не распознана"
+        norm = f"{fmt_t(p['norm_t'])} т" if p["norm_t"] is not None else "норматив без массы"
+        files_a = ", ".join(p["act_files"]) or "акт"
+        files_o = ", ".join(p["oos_files"]) or "ООС"
+        head = (f"факт по акту {fact} (код {_fkko.fmt(p['act'])}, {files_a}) "
+                f"{'превышает' if p['over'] else 'против'} норматив{'' if p['over'] else 'а'} ООС "
+                f"{norm} (код {_fkko.fmt(p['oos'])}, {files_o})"
+                + (" более чем на 10 %" if p["over"] else ""))
+        cross_by_code.setdefault(p["act"], []).append(
+            head + " — коды разные, по наименованию это тот же отход: уточните код ФККО в акте или ООС")
+        cross_by_code.setdefault(p["oos"], []).append(
+            f"по актам тот же отход передаётся под кодом {_fkko.fmt(p['act'])} ({files_a}): {fact}"
+            + (f" против норматива {norm}" + (" — превышение более чем на 10 %" if p["over"] else ""))
+            + " — уточните код ФККО")
+    # похожий отход, но другой класс опасности — сомнение, «не предусмотрен» остаётся
+    class_doubts = cross_class_doubts(rows)
+    doubt_by_code: dict[str, list[str]] = {}
+    for d in class_doubts:
+        doubt_by_code.setdefault(d["act"], []).append(
+            f"похожий отход другого класса опасности в ООС: {_fkko.fmt(d['oos'])} «{d['oos_name']}» "
+            f"({d['oos_class']} класс против {d['act_class']} в акте) — уточните код ФККО")
+        doubt_by_code.setdefault(d["oos"], []).append(
+            f"по актам похожий отход другого класса опасности: {_fkko.fmt(d['act'])} «{d['act_name']}» "
+            f"({d['act_class']} класс против {d['oos_class']} в ООС) — уточните код ФККО")
     for code in sorted(rows):
         if code in skip:
             continue                        # удалён пользователем — не воскрешаем
         r = rows[code]
         issues = _issues(r, any_project)
+        if code in cross_by_code:
+            # «в ООС не предусмотрен» снимается: отход найден под другим кодом
+            issues = [i for i in issues if "не предусмотрен" not in i] + cross_by_code[code]
+        issues += doubt_by_code.get(code, [])
         in_oos = any(k in r.sources for k in _PROJECT)
         has_acts = "act" in r.sources
         oos_only += in_oos and not has_acts
@@ -367,4 +600,6 @@ def build(ctx, site_dir: str | Path | None) -> dict:
             "totals": {"fkko": len(out_rows),
                        "with_issues": sum(1 for r in out_rows if r["issues"]),
                        "oos_only": oos_only, "acts_only": acts_only},
-            "no_oos": not any_project}
+            "no_oos": not any_project,
+            "cross_code": [_plain(p) for p in pairs if p["act"] not in skip and p["oos"] not in skip],
+            "cross_class": [d for d in class_doubts if d["act"] not in skip and d["oos"] not in skip]}

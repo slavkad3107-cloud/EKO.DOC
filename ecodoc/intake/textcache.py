@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+from ecodoc.core.atomic import atomic_replace
+
 import gzip
 import json
 from pathlib import Path
@@ -47,7 +49,7 @@ def save(site_dir: str | Path, sha1: str, doc) -> Path | None:
     tmp = p.with_suffix(".tmp")
     with gzip.open(tmp, "wt", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False)
-    tmp.replace(p)
+    atomic_replace(tmp, p)
     return p
 
 

@@ -6,6 +6,9 @@ JSON — это «форма для ручной доводки»: после п
 """
 from __future__ import annotations
 
+from ecodoc.core import num
+from ecodoc.core.atomic import write_text_atomic
+
 import json
 from dataclasses import fields, is_dataclass
 from decimal import Decimal
@@ -22,7 +25,10 @@ def _enc(obj):
     if isinstance(obj, Enum):
         return obj.value
     if isinstance(obj, Decimal):
-        return str(obj)
+        # обычная десятичная запись (ПЛ-226, Х-60): str(Decimal) малой массы —
+        # «9E-7» (так она лежала в context.json и показывалась в поле формы),
+        # «круглой нормализованной» — «3.5E+2»; хвостовые нули — как записаны
+        return num.plain(obj)
     if isinstance(obj, list):
         return [_enc(x) for x in obj]
     if isinstance(obj, dict):
@@ -34,11 +40,10 @@ def to_json(ctx: ReportContext, path: str | Path) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # атомарная запись: context.json — единственная база площадки; сбой на
-    # середине записи не должен оставить битый файл
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(_enc(ctx), ensure_ascii=False, indent=2),
-                   encoding="utf-8")
-    tmp.replace(path)
+    # середине записи не должен оставить битый файл. Временный файл — с
+    # уникальным именем (core/atomic, P9-24): общее «context.json.tmp» давало
+    # отказы при одновременном сохранении из двух потоков
+    write_text_atomic(path, json.dumps(_enc(ctx), ensure_ascii=False, indent=2))
     return path
 
 

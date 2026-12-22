@@ -40,11 +40,221 @@ _log = logging.getLogger(__name__)
 _REF = tmpl.REF_825
 
 
+def _monthly_view(ctx: ReportContext) -> tuple[ReportContext, list[str]]:
+    """Месячный срез без изменения годовых данных и источников площадки."""
+    import copy
+    from ecodoc.core import waste_agg as wa
+    month = tmpl.period_month(ctx)
+    if month is None:
+        if (ctx.extra or {}).get("period_month") not in (None, ""):
+            return ctx, ["Указан неверный месяц журнала. Уточните отчётный период."]
+        return ctx, []
+    if not ctx.period.year:
+        return ctx, ["Укажите год месячного журнала."]
+    if not ctx.waste_acts:
+        return ctx, []  # ручной журнал за выбранный период
+    view = copy.deepcopy(ctx)
+    warnings = []
+    if view.extra.get("period_text"):
+        warnings.append("Проверьте подпись периода. Для расчёта использован выбранный месяц.")
+        view.extra.pop("period_text")
+    mapping = wa.act_code_map(view)
+    codes = set()
+    acts = []
+    for act in view.waste_acts:
+        code = wa.norm_fkko(act.fkko_code)
+        codes.add(mapping.get(code) or code or (act.name or "").strip().lower())
+        year, mon = wa.act_year_month(act)
+        if year and year != int(ctx.period.year):
+            continue
+        if not year or not mon or not 1 <= mon <= 12:
+            warnings.append(f"Акт «{act.name}» без точного месяца и года исключён. Уточните дату.")
+        elif mon == month:
+            acts.append(act)
+    view.waste_acts = acts
+    view.period.quarter = None
+    # Убираем только прежнюю свёртку. Без этого годовая масса другого
+    # месяца остаётся как «ручная» у кода, не встречавшегося в выбранном.
+    for w in view.wastes:
+        if wa._flow_key(w) in codes:
+            for key in wa._ACT_FIELDS:
+                setattr(w, key, D(0))
+    view.extra["waste_receivers"] = [
+        r for r in view.extra.get("waste_receivers") or []
+        if isinstance(r, dict) and wa.norm_fkko(r.get("fkko")) not in codes]
+    wa.apply_acts(view)
+    return view, list(dict.fromkeys(warnings))
+
+
+def _comp_item(name, percent) -> str:
+    """«Бумага 23,1%» — число как в паспорте (waste_passport._fmt_pct:
+    запятая, без хвостовых нулей); было «Бумага 23.04%» с точкой."""
+    from ecodoc.development.waste_passport import _fmt_pct
+    name = str(name or "").strip()
+    pct = _fmt_pct(percent) if str(percent if percent is not None else "").strip() else ""
+    return f"{name} {pct}%" if pct else name
+
+
+def _passport_details(ctx, w) -> dict:
+    """Сведения паспорта (waste_passport._details) без записи в базу: _details
+    дописывает реквизиты протокола во вложенные словари waste_details —
+    журнал работает на копии этой записи (remember_details не вызывается).
+    Сбой разбора — {} (графы 5–7 тогда из справочника ФККО / пусто)."""
+    import copy
+    from ecodoc.development import waste_passport as wp
+    extra = ctx.extra if isinstance(getattr(ctx, "extra", None), dict) else {}
+    safe = copy.copy(ctx)
+    safe.extra = dict(extra)
+    if isinstance(extra.get("waste_details"), dict):
+        safe.extra["waste_details"] = copy.deepcopy(extra["waste_details"])
+    try:
+        return wp._details(safe, w)
+    except Exception as e:  # noqa: BLE001 — журнал не должен падать на сведениях паспорта
+        _log.warning("waste-movement: сведения паспорта для %s не получены: %s", w.fkko_code, e)
+        return {}
+
+
+def app1_fields(ctx, w, issues: list | None = None) -> tuple[str, str, str]:
+    """Графы 5–7 прил. 1 (происхождение, агрегатное состояние, состав).
+
+    Порядок источников по каждой графе (ПЛ-51, P3-14): запись отхода
+    (ручной ввод) → extra.waste_details[код] → сведения, которыми пользуется
+    паспорт (waste_passport._details: протокол состава, справочник паспортов,
+    справочник ФККО). Агрегатное состояние — новый ключ aggregate_state, затем
+    старый «агрегатное состояние и физическая форма» (О11, ЗА-49), затем по
+    9–10 знакам кода ФККО (waste_passport.aggregate_state).
+
+    Состав из waste_details — только введённый вручную (composition_source не
+    из программы): кэш прежней генерации паспорта перечитывается из протокола
+    (как в паспорте), иначе в журнал шли числа неверно прочитанного протокола
+    («Бумага 23.04» при 23,1 в протоколе). Состав из сведений паспорта не
+    печатается, когда паспорт по ним — только черновик
+    (waste_passport.draft_reason: протокол другого лица, заказчик не
+    подтверждён, конфликт кодов, нераспознанные наименования, неполный
+    состав, сумма не 100 %, номер протокола прочитан нечётко — ocr_no_unsure,
+    П4-7: намеренно, состав мог быть чужой пробы, М5-28) — графа пустая,
+    причина в issues («состав отхода <код> не напечатан: …»); состава нет
+    нигде — «графа 7 прил. 1 пуста: …».
+    issues — список Issue (render_issues журнала); в базу ничего не пишется."""
+    from ecodoc.core.fkko import fmt as _fmt
+    from ecodoc.core.fkko import norm as _norm
+    from ecodoc.development import waste_passport as wp
+    extra = ctx.extra if isinstance(getattr(ctx, "extra", None), dict) else {}
+    details = extra.get("waste_details") or {}
+    rec: dict = {}
+    if isinstance(details, dict):
+        code = _norm(w.fkko_code)
+        for k, v in details.items():
+            if isinstance(v, dict) and _norm(k) == code:
+                rec = v
+                break
+    origin = str(w.origin or "").strip() or str(rec.get("origin") or "").strip()
+    agg = str(w.aggregate_state or "").strip() or wp.agg_state_of(rec)
+    comp = str(w.composition or "").strip() or str(rec.get("composition") or "").strip()
+    manual = bool(rec.get("components")) and (
+        str(rec.get("composition_source") or "manual") not in wp._PROGRAM_SOURCES)
+    if not comp and manual:
+        comps = [c for c in (rec.get("components") or []) if isinstance(c, dict)]
+        comp = "; ".join(_comp_item(c.get("name"), c.get("percent"))
+                         for c in comps if c.get("name"))
+        if comp and (rec.get("composition_note") or rec.get("incomplete")):
+            # состав распознан не полностью — в графу 7 только с пометкой
+            # (ревью Opus В6)
+            comp += " (состав неполный)"
+    if origin and agg and comp:
+        return origin, agg, comp
+    d = _passport_details(ctx, w)
+    origin = origin or str(d.get("origin") or "").strip()
+    agg = agg or wp.agg_state_of(d) or wp.aggregate_state(w.fkko_code)
+    if not comp:
+        label = _fmt(w.fkko_code) if w.fkko_code else f"«{w.name or ''}»"
+        comps = [c for c in (d.get("components") or []) if isinstance(c, dict) and c.get("name")]
+        reason = wp.draft_reason(d) if d else ""
+        note = ""
+        if not comps and not d.get("_comp_incomplete"):
+            note = (f"графа 7 прил. 1 пуста: состава отхода {label} в базе нет "
+                    "(протокол, паспорт или заключение ИЭИ)")
+        elif reason or not comps:
+            note = f"состав отхода {label} не напечатан: {reason or 'состав распознан не полностью'}"
+        else:
+            comp = "; ".join(_comp_item(c.get("name"), c.get("percent"))
+                             for c in wp._sorted_components(comps))
+        if note and issues is not None:
+            issues.append(Issue("warning", "прил. 1", note))
+    return origin, agg, comp
+
+
 @register
 class WasteMovement(Report):
     code = "waste-movement"
     title = "Данные учёта отходов (журнал, Приказ №1028; с 01.09.2026 — №227)"
     has_xml = False  # журнал учёта не выгружается в ЛКПП — только печатная форма
+
+    def __init__(self, context: ReportContext):
+        view, self._period_issues = _monthly_view(context)
+        super().__init__(view)
+
+    def _merged(self) -> tuple[list, list[dict]]:
+        """Свои операции считаются отдельно от массы для платы."""
+        from ecodoc.core.waste_agg import merge_same_code
+        return merge_same_code(self.ctx.wastes or [])
+
+    def _rows(self) -> list:
+        return self._merged()[0]
+
+    def draft_reasons(self) -> list[str]:
+        """Почему журнал выходит только ЧЕРНОВИК_ (пусто — чистовик): код ФККО
+        записан в перечне несколько раз с одинаковыми данными или с разными
+        классами опасности — правило и слова 2-ТП (отходы)."""
+        from ecodoc.core.waste_agg import same_code_draft_reasons
+        rows, notes = self._merged()
+        return self._site_issues() + self._period_issues + same_code_draft_reasons(notes) + [
+            i.message for i in self._balance_issues(rows)]
+
+    def _site_issues(self):
+        from ecodoc.core.site_profile import document_site
+        if (self.ctx.extra or {}).get("site_line"):
+            return []
+        return document_site(self.ctx)[2]
+
+    def _balance_issues(self, rows):
+        """Хранение на своём объекте остаётся в остатке, передачу не дублируем."""
+        own = tmpl._own_objects(self.ctx) if tmpl.edition(self.ctx) == tmpl.ED_227 else {}
+        for w in rows:
+            code = fkko.norm(w.fkko_code)
+            extra = own.get(code, {})
+            bal_in = (D(w.accumulated_start) + D(w.accumulated_start_nakopl)
+                      + D(w.generated) + D(w.received) + D(extra.get("received_own") or 0))
+            bal_out = (D(w.used) + D(w.neutralized) + D(w.transferred)
+                       + D(extra.get("transferred_own") or 0) + D(w.placed_burial)
+                       + D(w.accumulated_end) + D(w.accumulated_end_nakopl))
+            if abs(bal_in - bal_out) > D("0.00005"):
+                yield Issue("warning", f"баланс/{code}",
+                            f"По отходу {code or w.name} приход {bal_in} ≠ расход+остаток {bal_out}. "
+                            "Проверьте движение и остатки хранения и накопления.")
+        # Вид размещения проверяем до свёртки. У двух записей одного
+        # кода подтверждение хранения первой ничего не говорит о второй.
+        from ecodoc.core.waste_agg import placed_unknown_by_row, placed_kind_unknown
+
+        def unresolved(w):
+            if not placed_kind_unknown(w):
+                return D(0)
+            return max(D(0), D(w.placed_norm) + D(w.placed_over)
+                       - D(w.transferred_storage) - D(w.transferred_burial))
+
+        for code, mass in placed_unknown_by_row(self.ctx.wastes or [], mass=unresolved):
+            yield Issue("warning", f"размещение/{code}",
+                        f"По отходу {code} указана масса для платы без вида размещения "
+                        f"({mass} т). Уточните хранение, захоронение или передачу другому лицу.")
+
+    def _out_path(self, out_path: Path) -> Path:
+        """Путь файла: при draft_reasons — с префиксом ЧЕРНОВИК_ (уже стоящий
+        не задваивается); вызывающий берёт возвращённый путь."""
+        from ecodoc.core.waste_agg import DRAFT_PREFIX
+        out_path = self._ensure_dir(out_path)
+        if self.draft_reasons() and not out_path.name.startswith(DRAFT_PREFIX):
+            out_path = out_path.with_name(DRAFT_PREFIX + out_path.name)
+        return out_path
 
     # --- проверка данных ---
     def validate(self) -> list[Issue]:
@@ -53,15 +263,22 @@ class WasteMovement(Report):
             issues.append(Issue("error", "ИНН", "не указан ИНН"))
         if not self.ctx.wastes:
             issues.append(Issue("error", "отходы", "нет ни одной позиции отходов"))
-        for w in self.ctx.wastes:
-            bal_in = (D(w.accumulated_start) + D(w.accumulated_start_nakopl)
-                      + D(w.generated) + D(w.received))
-            bal_out = (D(w.used) + D(w.neutralized) + D(w.transferred)
-                       + D(w.placed_norm) + D(w.placed_over) + D(w.accumulated_end))
-            if abs(bal_in - bal_out) > D("0.001"):
-                issues.append(Issue(
-                    "warning", f"баланс/{w.fkko_code}",
-                    f"приход {bal_in} ≠ расход+остаток {bal_out}"))
+        # записи одного кода сведены (правило и слова 2-ТП (отходы)); класс
+        # записи ≠ 11-й цифре кода ФККО
+        from ecodoc.core import waste_agg as _wa
+        rows, notes = self._merged()
+        issues.extend(_wa.same_code_issues(notes, what="журнал"))
+        issues.extend(_wa.class_digit_issues(self.ctx.wastes))
+        # ФИО на титуле («Ответственный исполнитель») — как в карточке, молча
+        # не меняется; родительный падеж — пробел общим правилом (core/approver)
+        from ecodoc.core import approver
+        fio_gap = approver.head_fio(self.ctx, "в журнале",
+                                    self.ctx.organization.director_name, card=True)[1]
+        if fio_gap:
+            issues.append(Issue("warning", "руководитель", fio_gap))
+        issues.extend(Issue("warning", "период", note) for note in self._period_issues)
+        issues.extend(Issue("warning", "площадка", note) for note in self._site_issues())
+        issues.extend(self._balance_issues(rows))
         return issues
 
     def render_xml(self, out_path: Path) -> Path:  # pragma: no cover - формы нет
@@ -69,18 +286,29 @@ class WasteMovement(Report):
 
     # --- печатная форма ---
     def render_print(self, out_path: Path) -> Path:
-        out_path = self._ensure_dir(out_path)
+        out_path = self._out_path(out_path)
         # предупреждения, возникшие при самой генерации (validate() их знать
         # не может — бланк пробуется только здесь); GUI/CLI читают после рендера
         self.render_issues: list[Issue] = []
         self.ed = tmpl.edition(self.ctx)
         self.ref = tmpl.ref_text(self.ed)
+        # строки — виды отходов (записи одного кода сведены): бланк заполняется
+        # по копии контекста с этими строками, база не меняется
+        import copy
+        rows = self._rows()
+        view = copy.copy(self.ctx)
+        view.wastes = list(rows)
+        # графы 5–7 прил. 1 — один расчёт на оба пути (бланк и рисование кодом),
+        # предупреждения о составе — один раз, после замечаний о бланке (ПЛ-51)
+        app1_issues: list[Issue] = []
+        self._app1 = [app1_fields(self.ctx, w, app1_issues) for w in rows]
         # если у пользователя есть свой бланк журнала (папка «Формы») — заполняем
         # ЕГО: там формулы и привычная вёрстка. Нет бланка — рисуем лист сами.
         try:
             from ecodoc.reports.waste_movement.template import fill
-            filled = fill(self.ctx, out_path, issues=self.render_issues)
+            filled = fill(view, out_path, issues=self.render_issues, app1=self._app1)
             if filled is not None:
+                self.render_issues.extend(app1_issues)
                 return filled
         except Exception as e:
             # бланк не подошёл — обычная генерация. Но сбой НЕ глотаем молча:
@@ -95,6 +323,7 @@ class WasteMovement(Report):
         self._sheet_app2(wb)
         self._sheet_app3(wb)
         self._sheet_app4(wb)
+        self.render_issues.extend(app1_issues)
         return xlsx.save(wb, out_path)
 
     def _n(self, v):
@@ -150,14 +379,16 @@ class WasteMovement(Report):
         for i in range(7):
             xlsx.cell(ws, f"{chr(65+i)}5", i + 1, italic=True, size=9)
         r = 6
-        for n, w in enumerate(self.ctx.wastes, 1):
+        for n, w in enumerate(self._rows(), 1):
             xlsx.cell(ws, f"A{r}", n)
             xlsx.cell(ws, f"B{r}", w.name, align="left")
             xlsx.cell(ws, f"C{r}", fkko.fmt(w.fkko_code))
             xlsx.cell(ws, f"D{r}", w.hazard_class)
-            xlsx.cell(ws, f"E{r}", w.origin, align="left")
-            xlsx.cell(ws, f"F{r}", w.aggregate_state, align="left")
-            xlsx.cell(ws, f"G{r}", w.composition, align="left")
+            app1 = getattr(self, "_app1", None)
+            origin, agg, comp = app1[n - 1] if app1 and n <= len(app1) else app1_fields(self.ctx, w)
+            xlsx.cell(ws, f"E{r}", origin, align="left")
+            xlsx.cell(ws, f"F{r}", agg, align="left")
+            xlsx.cell(ws, f"G{r}", comp, align="left")
             r += 1
         xlsx.heights(ws, {1: 40, 4: 60})
 
@@ -208,7 +439,8 @@ class WasteMovement(Report):
         for i, lbl in enumerate(nums1):
             xlsx.cell(ws, f"{chr(65+i)}7", lbl, italic=True, size=9)
         r = 8
-        for n, w in enumerate(self.ctx.wastes, 1):
+        rows = self._rows()
+        for n, w in enumerate(rows, 1):
             xlsx.cell(ws, f"A{r}", n)
             xlsx.cell(ws, f"B{r}", w.name, align="left")
             xlsx.cell(ws, f"C{r}", fkko.fmt(w.fkko_code))
@@ -260,13 +492,9 @@ class WasteMovement(Report):
         for i, lbl in enumerate(["А"] + list(range(first, first + width - 1))):
             xlsx.cell(ws, f"{chr(65+i)}{num_r}", lbl, italic=True, size=9)
         dr = num_r + 1
-        for n, w in enumerate(self.ctx.wastes, 1):
-            placed = self._n(D(w.placed_norm) + D(w.placed_over))
+        for n, w in enumerate(rows, 1):
             p_st, p_bu = self._n(w.placed_storage), self._n(w.placed_burial)
-            if placed and not p_st and not p_bu:
-                # модель не делит собственное размещение — относим к
-                # захоронению (типовой случай размещения у полигона)
-                p_bu = placed
+            placed = self._n(D(p_st) + D(p_bu))
             vals = [n, self._n(w.processed), self._n(w.used), self._n(w.neutralized),
                     self._n(w.transferred)]
             if new:
@@ -312,7 +540,7 @@ class WasteMovement(Report):
         for i, n in enumerate(range(1, 15)):
             xlsx.cell(ws, f"{_col(i)}7", n, italic=True, size=9)
         r = 8
-        for n, w in enumerate(self.ctx.wastes, 1):   # n — № отхода из Прил. 1
+        for n, w in enumerate(self._rows(), 1):      # n — № отхода из Прил. 1
             if D(w.transferred) == 0:
                 continue
             info = recv.get(fkko.norm(w.fkko_code), {})
@@ -374,7 +602,7 @@ class WasteMovement(Report):
             xlsx.cell(ws, f"{_col(i)}8", n, italic=True, size=9)
         r = 9
         got = False
-        for n, w in enumerate(self.ctx.wastes, 1):   # n — № отхода из Прил. 1
+        for n, w in enumerate(self._rows(), 1):      # n — № отхода из Прил. 1
             if D(w.received) == 0:
                 continue
             got = True

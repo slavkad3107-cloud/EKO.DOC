@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from ecodoc.development.dispersion import DispersionResult, calc_point, s1
+from ecodoc.development.dispersion import DispersionResult, _plain, _sig, calc_point, s1
 
 
 @dataclass
@@ -305,13 +305,13 @@ def render_svg(grid: GridResult, width: int = 640) -> str:
         yy = 34 + k * 16
         parts.append(f'<rect x="{lx}" y="{yy}" width="14" height="14" '
                      f'fill="{_color(t if use_share else t)}"/>')
-        label = f"{t:.2f}" if use_share else f"{t*vmax:.3g}"
+        label = f"{t:.2f}" if use_share else _sig(t * vmax, 3)
         parts.append(f'<text x="{lx+18}" y="{yy+11}" fill="#333">{label}</text>')
 
     parts.append(f'<text x="10" y="{H-6}" fill="#7a0010">'
                  f'Максимум: {grid.share_max:.2f} ПДК'
                  f'{"  ✖ ПРЕВЫШЕНИЕ" if grid.share_max>1 else ""}  '
-                 f'({grid.cmax:.4g} мг/м³, {_esc(grid.substance)})</text>')
+                 f'({_sig(grid.cmax)} мг/м³, {_esc(grid.substance)})</text>')
     parts.append('</svg>')
     return "\n".join(parts)
 
@@ -324,10 +324,10 @@ def _esc(s: str) -> str:
 def summary(grid: GridResult) -> str:
     lines = [f"── Карта рассеивания: {grid.substance} ──",
              f"Источников: {len(grid.sources)}   сетка {len(grid.xs)}×{len(grid.ys)}",
-             f"Максимум приземной концентрации: {grid.cmax:.4g} мг/м³"]
+             f"Максимум приземной концентрации: {_sig(grid.cmax)} мг/м³"]
     if grid.pdk > 0:
         m = "✖ ПРЕВЫШЕНИЕ ПДК" if grid.share_max > 1 else "✓ в пределах ПДК"
-        lines.append(f"ПДКм.р. = {grid.pdk} мг/м³   макс. доля = "
+        lines.append(f"ПДКм.р. = {_plain(grid.pdk)} мг/м³   макс. доля = "
                      f"{grid.share_max:.2f} {m}")
     if grid.bg:
         lines.append(f"Учтён фон: {grid.bg} мг/м³")

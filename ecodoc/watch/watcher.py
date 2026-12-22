@@ -1,10 +1,17 @@
 """Слежение за изменениями форм: снимки страниц-источников и сравнение.
 
-`ecodoc watch check` скачивает каждую страницу из sources.json, приводит
-к тексту (без тегов/пробелов), считает хэш и сравнивает со снимком в
-~/.ecodoc/watch/. Изменение хэша = сигнал «форму/ставки/схему могли
-поменять — проверьте вручную». Это сторожок, а не парсер права: он не
-интерпретирует изменения, он их замечает.
+`ecodoc watch check` (и плашка «Проверка при запуске») скачивает каждую
+страницу из sources.json, приводит к тексту (без тегов/пробелов), считает
+хэш и сравнивает со снимком в ~/.ecodoc/watch/ (<id>.json — хэш, дата,
+адрес; <id>.txt — текст страницы). Хэш — только сигнал: «ИЗМЕНИЛОСЬ»
+ставится, если по сравнению с сохранённым текстом изменился текст документа
+или редакция акта (`revisor.compare_content`), с цитатой «было … → стало …»;
+сменились баннер, меню или подвал сайта — снимок обновляется молча; пустая
+или служебная страница сайта (анти-бот, ошибка) — «не проверено», сохранённый
+текст ею не затирается. Это
+сторожок, а не парсер права: он не толкует изменения, он их замечает. У
+ревизора (`ecodoc revise`) свои тексты и снимки — изменение, которое первой
+увидела плашка, ревизор всё равно покажет решением.
 
 Дополнительно `--xsd <папка>`: следит за локальной папкой XSD-схем ЛКПП
 (появление новых версий файлов).
@@ -64,30 +71,108 @@ def _snap_path(source_id: str) -> Path:
     return SNAP_DIR / f"{source_id}.json"
 
 
-def check_source(src: dict, save: bool = True) -> dict:
-    """Вернуть {'id', 'status': new|same|changed|error, 'detail'}.
+def _text_path(source_id: str) -> Path:
+    """Текст страницы рядом со снимком хэша: по нему сторож сравнивает
+    следующую загрузку по содержанию (P8-52)."""
+    return SNAP_DIR / f"{source_id}.txt"
 
-    save=False — только сравнить, снимок не трогать: так сверка бланков по
-    НПА не «съедает» изменение, которое должен показать штатный `watch check`."""
-    out = {"id": src["id"], "name": src["name"], "status": "same", "detail": ""}
+
+QUOTE_LEN = 200     # цитата изменения на плашке и в `watch check`
+
+
+def check_source(src: dict, save: bool = True) -> dict:
+    """Вернуть {'id', 'name', 'status': new|same|changed|error, 'detail', 'quote'}.
+
+    Хэш страницы — только сигнал (P8-52, 14.11.2026): хэш другой — текст
+    сравнивается с сохранённым `<id>.txt` по содержанию
+    (`revisor.compare_content`: текст документа без меню, подвала и заглушек
+    сайта и редакция акта в заголовке). Сменилась одна обвязка — `same`,
+    снимок обновляется молча; изменилось содержание — `changed`, в `detail` —
+    цитата «было … → стало …» (до QUOTE_LEN знаков) и пояснение. Снимок
+    прежней версии без текста (только хэш) или карточка сменила адрес — один
+    раз `new` с записью текста, без «ИЗМЕНИЛОСЬ». Пустая страница или
+    страница профильного сайта без текста документа (`revisor.page_usable`:
+    анти-бот, ошибка с HTTP 200) — `error` «не проверено», снимок и текст не
+    тронуты; сохранённый текст сам без текста документа — `new`.
+
+    save=False — только сравнить, снимок и текст не трогать: так сверка
+    бланков по НПА не «съедает» изменение, которое должен показать штатный
+    `watch check`."""
+    out = {"id": src["id"], "name": src["name"], "status": "same", "detail": "", "quote": ""}
     try:
         text = _fetch_text(src["url"],
                            allow_insecure=bool(src.get("allow_insecure")))
     except Exception as e:
         out["status"], out["detail"] = "error", str(e)
         return out
+    # импорт внутри функции: ревизор сам импортирует сторожа
+    from ecodoc.core.revisor import compare_content, content_view, page_usable
+    usable, why_bad = page_usable(src, text)
+    if not usable:
+        # пустая страница или служебная страница сайта без текста документа
+        # (анти-бот, ошибка с HTTP 200): не сравниваем и не затираем ею текст —
+        # иначе ложное «ИЗМЕНИЛОСЬ», второе на возврате настоящей страницы и
+        # потерянная база сравнения (ревью ЗП-1 X2, 14.11.2026)
+        out["status"] = "error"
+        out["detail"] = (f"не проверено: {why_bad}; снимок и текст не тронуты — проверим "
+                         f"при следующем запуске")
+        return out
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    snap_file = _snap_path(src["id"])
-    prev = json.loads(snap_file.read_text(encoding="utf-8")) \
-        if snap_file.exists() else None
+    snap_file, text_file = _snap_path(src["id"]), _text_path(src["id"])
+    try:
+        prev = json.loads(snap_file.read_text(encoding="utf-8")) \
+            if snap_file.exists() else None
+    except (OSError, ValueError):
+        prev = None
+    if not isinstance(prev, dict):
+        prev = None
+    keep_old_text = False
+    if prev is not None and prev.get("sha256") == digest and prev.get("url") in (None, "", src["url"]):
+        # страница та же: сохранённый текст — эта же страница или прежний
+        # полный текст при заглушке сайта; переписать — только если текста нет
+        keep_old_text = text_file.exists()
     if prev is None:
         out["status"] = "new"
-    elif prev["sha256"] != digest:
-        out["status"] = "changed"
-        out["detail"] = f"снимок от {prev['date']} отличается"
+    elif prev.get("url") and prev["url"] != src["url"]:
+        out["status"] = "new"
+        out["detail"] = ("адрес карточки сменился — снимок снят заново, сравнивать будет "
+                         "следующий запуск")
+    elif prev.get("sha256") != digest:
+        try:
+            old = text_file.read_text(encoding="utf-8") if text_file.exists() else ""
+        except OSError:
+            old = ""
+        old_ok, old_why = page_usable(src, old) if old else (False, "")
+        if not old:
+            out["status"] = "new"
+            out["detail"] = ("прежний снимок — только хэш, без текста: текст записан, "
+                             "сравнение по содержанию — со следующего запуска")
+        elif not old_ok:
+            # сохранённый текст сам без текста документа (служебная страница,
+            # записанная до этой проверки) — сравнивать не с чем
+            out["status"] = "new"
+            out["detail"] = (f"сохранённый текст не годился в базу сравнения ({old_why}; "
+                             f"снимок от {prev.get('date', '?')}) — текст записан заново, "
+                             f"сравнение по содержанию — со следующего запуска")
+        else:
+            verdict, quote, why = compare_content(src, old, text)
+            if verdict == "same":
+                # заглушка сайта (consultant.ru по будням до 20:00) с той же
+                # редакцией не затирает сохранённый полный текст: с ним
+                # сравнит следующая загрузка полного текста
+                keep_old_text = (content_view(src, text)["stub"]
+                                 and not content_view(src, old)["stub"])
+            else:
+                q = str(quote or "")[:QUOTE_LEN]
+                out["status"], out["quote"] = "changed", q
+                out["detail"] = ((q or "текст документа отличается")
+                                 + f" [снимок от {prev.get('date', '?')}"
+                                 + (f"; {why}" if why else "") + "]")
     if not save:
         return out
     SNAP_DIR.mkdir(parents=True, exist_ok=True)
+    if not keep_old_text:       # сначала текст: обрыв между записями не теряет сравнение
+        text_file.write_text(text, encoding="utf-8")
     snap_file.write_text(json.dumps(
         {"sha256": digest, "date": date.today().isoformat(),
          "url": src["url"], "length": len(text)},
@@ -130,14 +215,19 @@ def _friendly(detail: str) -> str:
 
 def run_check_struct(xsd_dir: str | None = None) -> dict:
     """То же, что run_check, но структурой для плашки на экране:
-    {changed:[{id,name,forms,url,detail}], errors:[{id,name,detail}],
+    {changed:[{id,name,forms,url,detail,quote}], errors:[{id,name,detail}],
      same:[name], new:[name], summary, text, checked_at}."""
     from datetime import datetime
     res = {"changed": [], "errors": [], "same": [], "new": []}
     for src in load_sources():
         r = check_source(src)
+        # _friendly — только для ошибок сети: цитата изменения с «№ 503» или
+        # «504» не должна превращаться в «сайт временно недоступен»
+        detail = str(r.get("detail", "") or "")
         item = {"id": src.get("id", ""), "name": r["name"], "url": src.get("url", ""),
-                "forms": list(src.get("forms", [])), "detail": _friendly(r.get("detail", ""))}
+                "forms": list(src.get("forms", [])),
+                "detail": _friendly(detail) if r["status"] == "error" else detail,
+                "quote": str(r.get("quote", "") or "")}
         if r["status"] == "changed":
             res["changed"].append(item)
         elif r["status"] == "error":

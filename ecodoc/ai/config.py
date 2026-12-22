@@ -130,6 +130,8 @@ def save_key(provider: str, key: str, shared: bool = False) -> Path:
 
 
 def has_key(provider: str) -> bool:
+    if provider == "ovh":        # OVHcloud: анонимный режим, ключ не нужен
+        return True
     env = DEFAULT_KEY_ENV.get(provider, "")
     if env and os.environ.get(env):
         return True

@@ -50,11 +50,13 @@ ctx.extra['dvos'] ({"products": [...], "measures": [...], "accidents": [...]}),
 """
 from __future__ import annotations
 
+import re
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 from ecodoc.core.models import Medium, ReportContext
+from ecodoc.core import site_profile as SP
 
 TITLE = "Декларация о воздействии на окружающую среду"
 
@@ -182,47 +184,50 @@ ATTACHMENTS = [
     "N 195-ФЗ.",
 ]
 
+# Место ввода сведений декларации, у которых своего поля в окне нет, — данные
+# площадки в «Расширенно: все поля в формате JSON» вкладки ОБЪЕКТ (те же
+# слова, что у программы ПЭК, ПНООЛР и заявки НВОС). В строках для
+# пользователя (gaps(), пометки «[требуется: …]» черновика) — эти слова, а не
+# ключ базы (ключи extra['dvos'][…] и extra['pek'][…] — в docstring функций).
+JSON_PLACE = "вкладка ОБЪЕКТ → «Расширенно: все поля в формате JSON»"
+DV_DATA = f"данные декларации ({JSON_PLACE})"
+PEK_DATA = f"данные программы ПЭК ({JSON_PLACE})"
+
 # чего машина взять не может — единые формулировки для текста и gaps()
 EXTERNAL = {
     "authority": "наименование органа, уполномоченного на приём декларации "
                  "(территориальный орган Росприроднадзора или орган "
-                 "исполнительной власти субъекта РФ) — "
-                 "extra['dvos']['authority']",
+                 "исполнительной власти субъекта РФ) — " + DV_DATA,
     "okved_name": "наименование основного вида экономической деятельности "
-                  "по ЕГРЮЛ/ЕГРИП (п. 16-17 Порядка) — "
-                  "extra['dvos']['okved_name']",
+                  "по ЕГРЮЛ/ЕГРИП (п. 16-17 Порядка) — " + DV_DATA,
     "products": "виды и объём производимой продукции (товара) с кодами по "
-                "ОКПД2 — extra['dvos']['products'] (данные бухгалтерского "
+                "ОКПД2 — " + DV_DATA + " (данные бухгалтерского "
                 "учёта, максимальные значения за период действия "
                 "декларации, п. 19-20 Порядка)",
     "measures": "перечень реализованных природоохранных мероприятий по "
                 "действующему плану мероприятий по охране окружающей среды "
-                "(extra['dvos']['measures'], п. 21 Порядка)",
+                "(п. 21 Порядка) — " + DV_DATA,
     "accidents": "данные об авариях и инцидентах за предыдущие 7 лет "
-                 "(extra['dvos']['accidents']; если их не было — укажите "
-                 "пустой список)",
+                 "(если их не было — укажите пустой список) — " + DV_DATA,
     "air_details": "по каждому веществу раздела IV — класс опасности "
                    "(СанПиН 1.2.3685-21), данные об источнике выбросов и "
                    "максимальный разовый выброс, г/с — из расчёта НДВ "
-                   "(extra['dvos']['pollutant_details'][код])",
+                   "(сведения по коду вещества — " + DV_DATA + ")",
     "water_details": "по каждому веществу раздела V — наименование водного "
                      "объекта, класс опасности, данные об источнике сбросов "
                      "и НДС, мг/дм³ — из расчёта НДС "
-                     "(extra['dvos']['pollutant_details'][код])",
+                     "(сведения по коду вещества — " + DV_DATA + ")",
     "ndv": "расчёты нормативов допустимых выбросов (и сбросов — при их "
            "наличии), прилагаемые к декларации (п. 4 ст. 31.2 ФЗ-7; "
            "п. 12-13 Порядка)",
     "groro": "номера объектов размещения отходов в ГРОРО (для размещаемых "
-             "отходов; extra['dvos']['groro'][код ФККО])",
+             "отходов; по коду ФККО — " + DV_DATA + ")",
     "pek": "программа производственного экологического контроля: ФИО "
-           "утвердившего должностного лица и дата утверждения "
-           "(extra['pek']['responsible'], ['approved_date'])",
+           "утвердившего должностного лица и дата утверждения — " + PEK_DATA,
     "pek_report": "орган, в который представляется отчёт ПЭК, и дата "
-                  "представления последнего отчёта "
-                  "(extra['pek']['authority'], ['last_report_date'])",
+                  "представления последнего отчёта — " + PEK_DATA,
     "executor": "исполнитель, ответственный за представление декларации: "
-                "должность, ФИО, телефон, e-mail "
-                "(extra['dvos']['executor'])",
+                "должность, ФИО, телефон, e-mail — " + DV_DATA,
 }
 
 # ОПФ по префиксу наименования — только очевидные случаи, иначе [требуется]
@@ -238,14 +243,10 @@ _OPF = {
 
 
 def _num(value) -> str:
-    # п. 7 Порядка: при отсутствии показателя в графе ставится прочерк
-    if value in (None, ""):
-        return "-"
-    try:
-        d = Decimal(str(value).replace(",", "."))
-    except Exception:
-        return str(value)
-    return f"{d.normalize():f}" if d else "0"
+    # п. 7 Порядка: при отсутствии показателя в графе ставится прочерк;
+    # число — с запятой, без экспоненты (core/docx_base.num, Ф1)
+    from ecodoc.core import docx_base
+    return docx_base.num(value, empty="-", zero="0")
 
 
 def _dec(value) -> Decimal:
@@ -464,15 +465,121 @@ def pek_info(ctx: ReportContext) -> dict:
 
 
 def declared_period(ctx: ReportContext) -> tuple[int, int]:
-    """Период действия декларации: 7 лет с года подачи (п. 6 ст. 31.2)."""
-    year = ctx.period.year or date.today().year
+    """Период действия декларации: 7 лет с года подачи (п. 6 ст. 31.2); год
+    не указан — год «сегодня» программы (refdata.today)."""
+    from ecodoc.core import refdata
+    year = ctx.period.year or refdata.today().year
     return year, year + 6
 
 
 def accident_years(ctx: ReportContext) -> tuple[int, int]:
     """Семь лет, предшествующих подаче (п. 22 Порядка) — для заголовка III."""
-    year = ctx.period.year or date.today().year
+    from ecodoc.core import refdata
+    year = ctx.period.year or refdata.today().year
     return year - 7, year - 1
+
+
+def waste_basis(ctx: ReportContext) -> str:
+    """Основание показателей раздела VI.2 — своя фраза программы (не текст
+    формы № 117). Редакция методических указаний — как у ПНООЛР
+    (pnoolr.mu_edition: настройка → дата НООЛР → сегодня), а не только дата
+    декларации: декларация после 01.09.2026 может опираться на НООЛР по
+    № 1021. № 1021 — пп. 23.5–23.6; № 228 — подп. 3 и 5 п. 18 (прил. 6, 8, 9)
+    и п. 19 (прил. 11): «пп. 18–19 … (приложения № 6, 8, 11)» (проверяющий
+    ЗП-8, N-pnoolr228-11); реквизиты № 228 — forms_norms.NORMS['pnoolr']."""
+    try:
+        from ecodoc.development import pnoolr
+        ed = pnoolr.mu_edition(ctx)["edition"]
+        act = pnoolr._npa_parts()["new"] if ed == "228" else ""
+    except Exception:                      # pragma: no cover
+        ed, act = "1021", ""
+    if ed == "228" and act:
+        return ("нормативы образования отходов и лимиты на их размещение, пп. 18–19 "
+                "Методических указаний (приложения № 6, 8, 11), утверждённых "
+                + re.sub(r"^приказ\b", "приказом", act))
+    return ("проект нормативов образования отходов, п. 23.5-23.6 методических "
+            "указаний № 1021")
+
+
+# сноска <2> формы (дословно, FOOTNOTES[1]) называет срок СанПиН 1.2.3685-21
+# «действуют до 1 марта 2027 г.» — после этой даты её сверяют с действующей
+# редакцией формы (проверяющий ЗП-8, N-sanpin-m10)
+def _footnote2_gap(ctx: ReportContext) -> str:
+    """Сноска <2> после срока СанПиН: дата документа — та же, что у пробела
+    о сроке СанПиН в gaps (своей даты у ДВОС в данных нет): «сегодня»
+    программы, а если год подачи позже — 01.01 этого года (декларация
+    подаётся на 7 лет вперёд; 31.12 года подачи гасило напоминание прошлых
+    лет после 01.03.2027)."""
+    from ecodoc.core import refdata
+    year = ctx.period.year or 0
+    when = max(refdata.today(), date(int(year), 1, 1)) if year else refdata.today()
+    if when and when >= refdata.SANPIN_HYGIENE["valid_until"]:
+        return ("сноска <2> формы декларации (приказ № 117) называет "
+                f"{refdata.SANPIN_HYGIENE['short']} «действуют до 1 марта 2027 г.» — сверьте "
+                "сноску <2> с действующей редакцией формы ДВОС")
+    return ""
+
+
+# где печатается ФИО руководителя — для пробела о падеже (approver.head_fio →
+# waste_passport.fio_case_gap)
+FIO_WHERE = "в подписи руководителя декларации"
+# «контекст» без подписанта филиала: строка формы № 117 — «Руководитель
+# юридического лица/индивидуальный предприниматель», подписант филиала
+# (extra.approver) её не заменяет; approver.head_fio разбирает переданное ФИО
+# руководителя юрлица
+_NO_APPROVER = type("_NoApprover", (), {"extra": {}})()
+
+
+def head_fio(ctx: ReportContext) -> tuple[str, str]:
+    """(ФИО руководителя юрлица / ИП для подписи титульного листа, пробел о
+    падеже) — одно правило падежа всех документов (approver.head_fio): ФИО в
+    карточке (Organization.head_fio: director_name, у ИП без него — из
+    наименования) в родительном падеже («Кузнецова Ивана Сергеевича») —
+    краткая форма в именительном («Кузнецов И.С.»; фамилия, падеж которой
+    однозначно не определяется, — как в карточке), пробел — вторым
+    элементом; в именительном падеже и пустое — как есть, без пробела."""
+    org = ctx.organization
+    fio = re.sub(r"\s+", " ", str(getattr(org, "head_fio", "") or "")).strip()
+    if not fio:
+        return "", ""
+    from ecodoc.core import approver as _approver
+    printed, gap = _approver.head_fio(_NO_APPROVER, FIO_WHERE, fio)
+    return (printed or fio), gap
+
+
+def _mu_today_gap(ctx: ReportContext) -> str:
+    """Основание показателей раздела VI (waste_basis) выбрано по сегодняшней
+    дате: даты утверждения НООЛР и настройки редакции в данных нет
+    (pnoolr.mu_edition, source «today») — пробел, а не молчаливое «по
+    № 228»: декларация за прошлые годы может опираться на НООЛР по № 1021."""
+    try:
+        from ecodoc.development import pnoolr
+        mu = pnoolr.mu_edition(ctx)
+    except Exception:                      # pragma: no cover
+        return ""
+    if mu.get("source") != "today" or not mu.get("edition"):
+        return ""
+    return ("дата утверждения НООЛР не задана — редакция методических указаний для основания "
+            f"показателей раздела VI выбрана по сегодняшней дате (приказ № {mu['edition']}); "
+            "укажите дату утверждения проекта НООЛР или редакцию методических указаний "
+            f"(настройки ПНООЛР в данных площадки, {JSON_PLACE})")
+
+
+def _declaration_site(ctx: ReportContext):
+    """ДВОС привязана к коду объекта II категории. Адрес на титуле принадлежит организации."""
+    from types import SimpleNamespace
+
+    required = [o for o in ctx.objects if str(o.category or "").strip().upper() in ("II", "2")]
+    obj = SP.document_site(ctx)[0]
+    if required and not any(o is obj for o in required):
+        obj = SP.site_object(SimpleNamespace(objects=required)) or required[0]
+    notes = []
+    if SP.has_mixed_objects(ctx):
+        notes.append(SP.GAP_MIXED_OBJECTS)
+    if len(SP.distinct_codes(ctx)) > 1 or (len(required) > 1 and any(not o.code for o in required)):
+        notes.append(SP.GAP_SEVERAL_OBJECTS.format(code=obj.code or obj.name or "объекту без кода")
+                     + ". Проверьте принадлежность показателей этому объекту.")
+    return obj, notes
 
 
 def gaps(ctx: ReportContext) -> list[str]:
@@ -493,6 +600,7 @@ def gaps(ctx: ReportContext) -> list[str]:
     if not ctx.objects:
         out.append("не заведён объект НВОС: декларация подаётся по коду объекта")
     else:
+        out.extend(_declaration_site(ctx)[1])
         for o in ctx.objects:
             if not o.code:
                 out.append(f"объект «{o.name or '?'}»: не указан код объекта НВОС")
@@ -522,6 +630,10 @@ def gaps(ctx: ReportContext) -> list[str]:
     if any((r["placed"] and not r["groro_own"])
            or (r["to_placement"] and not r["groro_other"]) for r in wastes):
         out.append(f"требуется: {EXTERNAL['groro']}")
+    if wastes:                       # основание раздела VI — по сегодняшней дате
+        mu_gap = _mu_today_gap(ctx)
+        if mu_gap:
+            out.append(mu_gap)
     out.append(f"требуется: {EXTERNAL['ndv']}")
     pek = pek_info(ctx)
     if not (pek["approved_date"] and pek["responsible"]):
@@ -530,28 +642,43 @@ def gaps(ctx: ReportContext) -> list[str]:
         out.append(f"требуется: {EXTERNAL['pek_report']}")
     if not ex.get("executor"):
         out.append(f"требуется: {EXTERNAL['executor']}")
+    # ФИО руководителя в родительном падеже — в подписи краткая форма, здесь — почему
+    fio_gap = head_fio(ctx)[1]
+    if fio_gap:
+        out.append(fio_gap)
+    # срок СанПиН (до 01.03.2027) — проектный документ (7 лет с года подачи)
+    # без своей даты: «сегодня» программы или начало года подачи, если оно
+    # позже (refdata.hygiene_norms_gap_for(project=True)), только пробел;
+    # сноска <2> формы — сверить (та же дата, _footnote2_gap)
+    from ecodoc.core import refdata
+    hyg = refdata.hygiene_norms_gap_for(ctx, project=True, start=ctx.period.year or None)
+    if hyg:
+        out.append(hyg)
+    fn2 = _footnote2_gap(ctx)
+    if fn2:
+        out.append(fn2)
     return out
 
 
-def generate(ctx: ReportContext, out_path: str | Path) -> Path:
-    """Собрать декларацию (.docx) по форме приложения № 1 к приказу № 117."""
-    from docx import Document
+def generate(ctx: ReportContext, out_path: str | Path,
+             draft: bool | None = None) -> Path:
+    """Собрать декларацию (.docx) по форме приложения № 1 к приказу № 117
+    на А4. draft=None → extra['dvos']['draft'] (по умолчанию False):
+    пометки «[требуется: …]» — только в черновике, в чистовике на их месте
+    прочерк (п. 7 Порядка), перечень пропусков — gaps(ctx) (Ф1)."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH as AL
-    from docx.shared import Cm, Pt
+    from docx.shared import Pt
+
+    from ecodoc.core import docx_base
 
     org = ctx.organization
     ex = _dvos_extra(ctx)
-    obj = ctx.objects[0] if ctx.objects else None
+    obj, site_notes = _declaration_site(ctx)
     y1, y2 = declared_period(ctx)
     a_from, a_to = accident_years(ctx)
+    draft = docx_base.draft_flag(ctx, "dvos", draft)
 
-    doc = Document()
-    style = doc.styles["Normal"]
-    style.font.name = "Times New Roman"
-    style.font.size = Pt(12)
-    for s in doc.sections:
-        s.left_margin, s.right_margin = Cm(3), Cm(1.5)
-        s.top_margin, s.bottom_margin = Cm(2), Cm(2)
+    doc = docx_base.new_document(margins=(3, 1.5, 2, 2))
 
     # ── титульный лист — поля формы № 117 дословно и в том же порядке ────
     head = doc.add_paragraph()
@@ -609,7 +736,7 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
         "(при наличии), адрес электронной почты (при наличии))")
     doc.add_paragraph(
         "Руководитель юридического лица/индивидуальный предприниматель "
-        f"_____________ {org.director_name or ''}\n"
+        f"_____________ {head_fio(ctx)[0]}\n"
         f"«__» ______________ {y1} г.          место подписи и печати "
         "(при наличии)")
     doc.add_page_break()
@@ -713,7 +840,7 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
                 "1. Сведения об образовании и размещении отходов за "
                 "отчетный год")
             _table(doc, COLS_VI_1,
-                   [[str(i), _dash(r["fkko"]), _dash(r["name"]),
+                   [[str(i), _dash(docx_base.fkko_fmt(r["fkko"])), _dash(r["name"]),
                      str(r["hazard"] or "-"), _num(r["generated"]),
                      _num(r["placed"]), _dash(r["groro_own"]),
                      _num(r["to_placement"]), _dash(r["groro_other"])]
@@ -727,11 +854,9 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
             doc.add_paragraph(
                 f"Период действия Декларации — {y1}–{y2} гг.; показатели "
                 "приняты равными отчётному году при неизменности "
-                "технологических процессов (основание — проект нормативов "
-                "образования отходов, п. 23.5-23.6 методических указаний "
-                "№ 1021).")
+                f"технологических процессов (основание — {waste_basis(ctx)}).")
             _table(doc, COLS_VI_2,
-                   [[str(i), _dash(r["fkko"]), _dash(r["name"]),
+                   [[str(i), _dash(docx_base.fkko_fmt(r["fkko"])), _dash(r["name"]),
                      str(r["hazard"] or "-"), _num(r["generated"]),
                      _num(r["placed"]), _dash(r["groro_own"]),
                      _num(r["to_placement"]), _dash(r["groro_other"])]
@@ -779,9 +904,14 @@ def generate(ctx: ReportContext, out_path: str | Path) -> Path:
     for f in FOOTNOTES:
         doc.add_paragraph(f).runs[0].font.size = Pt(9)
 
+    docx_base.strip_marks(doc, draft, blank="-")   # чистовик — прочерк (п. 7 Порядка)
     out = Path(out_path)
+    if site_notes and not draft and not out.name.startswith(docx_base.DRAFT_PREFIX):
+        out = out.with_name(docx_base.DRAFT_PREFIX + out.name)
     out.parent.mkdir(parents=True, exist_ok=True)
     doc.save(out)
+    if site_notes and not draft:
+        docx_base.stamp_draft(out, " ".join(site_notes))
     return out
 
 

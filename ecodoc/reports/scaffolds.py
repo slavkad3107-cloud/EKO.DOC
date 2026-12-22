@@ -31,6 +31,14 @@ class _Dev(NotImplementedReport):
 
 
 @register
+class NVOSApplication(_Dev):
+    code = "nvos-application"
+    title = ("Заявка о постановке объекта НВОС на государственный учёт "
+             "(приказ МПР № 633 от 20.11.2025, с 01.03.2026)")
+    devdoc = True        # ecodoc/development/nvos_application.py
+
+
+@register
 class PNOOLR(_Dev):
     code = "pnoolr"
     title = "ПНООЛР — проект нормативов образования отходов и лимитов"
@@ -74,6 +82,17 @@ class DVOS(_Dev):
 
 
 @register
+class WWDeclaration(_Dev):
+    code = "ww-declaration"
+    # подаётся абонентом в организацию ВКХ ежегодно (до 1 ноября на очередной
+    # год, п. 127 Правил № 644) — карточка в «Отчётности», генератор .docx
+    domain = "reporting"
+    devdoc = True        # генератор: ecodoc/development/ww_declaration.py
+    title = ("Декларация о составе и свойствах сточных вод (приложение № 1(1) к Правилам "
+             "холодного водоснабжения и водоотведения, ПП РФ от 29.07.2013 № 644)")
+
+
+@register
 class AirInventory(_Dev):
     code = "air-inventory"
     title = "Инвентаризация источников выбросов (пр. МПР № 871)"
@@ -90,7 +109,7 @@ class WasteInventory(_Dev):
 @register
 class WastePassportDoc(_Dev):
     code = "waste-passport"
-    title = "Паспорта отходов I–IV класса (пр. МПР № 1026)"
+    title = "Паспорта отходов I–IV класса (пр. МПР № 286, с 01.09.2026)"
     devdoc = True        # генерируется: ecodoc/development/waste_passport.py
 
 
@@ -119,9 +138,15 @@ class OOSVolume(_Dev):
 @register
 class NDVVolume(_Dev):
     code = "ndv"
-    title = ("Том НДВ — сборка во вкладке «УПРЗА»: выгрузка источников → "
-             "расчёт в «Экологе» → загрузка результатов → том .docx")
-    implemented = False   # собирается кнопкой «Собрать том» во вкладке УПРЗА
+    # кнопка «Сгенерировать (.docx)» в «Разработке» (план обучения И3): том
+    # из инвентаризации без выгрузки УПРЗА — ЧЕРНОВИК_проект_НДВ с пробелом
+    # «выгрузка УПРЗА» в gaps (server.api_devdoc kind «ndv»); полный том с
+    # расчётом рассеивания по-прежнему собирается во вкладке «УПРЗА»
+    title = ("Том НДВ — черновик из инвентаризации (без расчёта рассеивания); "
+             "полный том — во вкладке «УПРЗА»: выгрузка источников → расчёт в "
+             "«Экологе» → загрузка результатов → том .docx")
+    devdoc = True         # черновик: ecodoc/development/volume_builder.py (api_devdoc «ndv»)
+    implemented = False   # полный том собирается кнопкой «Собрать том» во вкладке УПРЗА
 
 
 @register

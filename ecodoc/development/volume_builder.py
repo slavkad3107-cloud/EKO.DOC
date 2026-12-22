@@ -18,10 +18,12 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ecodoc.core.models import ReportContext
+from ecodoc.core.sanitize_records import org_display
 
 
 @dataclass
@@ -45,22 +47,79 @@ class VolumeSources:
 
 # по каким словам в названии листа/шапке узнаём тип выгрузки «Эколога»:
 # книга результатов обычно многолистовая, и пользователь грузит её целиком
+# (слова — после _low: строчные, «ё» → «е»)
 _SHEET_KINDS = (
     ("points", ("расчетн", "точк")),       # «Расчетные точки»
-    ("points", ("расчётн", "точк")),
     ("contrib", ("вклад",)),               # «Вклады источников»
     ("sources", ("источник",)),            # «Источники», «Параметры источников»
     ("dispersion", ("концентрац",)),       # «Максимальные концентрации»
     ("dispersion", ("результат",)),
 )
+# графа шапки — концентрация (результат расчёта), а не сведения о точке
+_CONC_WORDS = ("без фона", "без учета фона", "с фоном", "с учетом фона", "пдк",
+               "концентрац", "cмакс", "смакс", "cmax", "сmax")
+# графа координаты: отдельная буква X / Y (латиница или кириллица), «X1»,
+# «X, м», «Координата X»
+_AXIS_RX = {"x": re.compile(r"(?<![a-zа-я])[xх]\d?(?![a-zа-я0-9])"),
+            "y": re.compile(r"(?<![a-zа-я])[yу]\d?(?![a-zа-я0-9])")}
+# графы параметров ИЗАВ (таблица источников тоже с X/Y): у перечня расчётных
+# точек их не бывает — такой лист по одним X/Y точками не считается
+_SOURCE_PARAM_WORDS = ("диаметр", "скорост", "температур", "объем", "изав", "ширин", "гвс")
+_AXIS2_RX = re.compile(r"(?<![a-zа-я])[xхyу]2(?![a-zа-я0-9])")
+
+
+def _low(value) -> str:
+    return str(value or "").lower().replace("ё", "е")
 
 
 def _sheet_kind(title: str, header: list[str]) -> str | None:
-    text = (title + " " + " ".join(header)).lower()
+    """Тип листа выгрузки «Эколога» по названию и шапке.
+
+    «Расчётные точки» (перечень точек — таблица 3.4) — только лист без граф
+    концентраций и вещества, у которого есть графы X и Y либо так назван сам
+    лист. Графа «Расчетная точка» есть и в длинной выгрузке результатов
+    («Код, Вещество, Расчетная точка, Критерий, Без учета фона…, С учетом
+    фона…»): раньше такой лист уходил в «точки» по словам шапки — результаты в
+    том не попадали, таблица 3.4 заполнялась их строками, том оставался
+    черновиком «выгрузка не загружена» (ревизия ЗБ-42). Лист с графой точки
+    и графой концентрации — результаты, как бы он ни назывался («Лист1»).
+
+    ПЛ-19 (P4-41, Х-84 п. 5): лист с графами X и Y без граф концентрации и
+    вещества — перечень точек при любом названии («Точки», «РТ», «Лист1»):
+    раньше без слова «расчётные» он не распознавался, уходил в слот
+    результатов рассеивания, и том выходил чистовиком с перечнем точек под
+    заголовком таблицы 3.5. Листы источников и вкладов узнаются по названию
+    раньше (у них тоже бывают координаты)."""
+    name = _low(title)
+    head = [_low(h) for h in header]
+    text = name + " " + " ".join(head)
+    conc = any(w in h for h in head for w in _CONC_WORDS)
+    substance = any("веществ" in h for h in head)
+    xy = all(any(rx.search(h) for h in head) for rx in _AXIS_RX.values())
+    named_points = "расчетн" in name and "точк" in name
+    source_like = (any(w in h for h in head for w in _SOURCE_PARAM_WORDS)
+                   or any(_AXIS2_RX.search(h) for h in head))
+    points_by_head = xy and not conc and not substance and not source_like
     for kind, words in _SHEET_KINDS:
-        if all(w in text for w in words):
-            return kind
+        if not all(w in text for w in words):
+            continue
+        if kind == "points" and (conc or substance or not (xy or named_points)):
+            continue                       # графа точки в таблице результатов / вкладов
+        if kind == "dispersion" and points_by_head:
+            return "points"                # «Результаты» с X/Y, но без концентраций — точки
+        return kind
+    if conc and any("точк" in h or re.fullmatch(r"рт\b.*", h) for h in head):
+        return "dispersion"                # графа точки («Расчетная точка», «РТ») + концентрации
+    if points_by_head:
+        return "points"                    # «Точки», «РТ», «Лист1» с графами X / Y
     return None
+
+
+def looks_like_results(header: list[str]) -> bool:
+    """Шапка похожа на результаты расчёта рассеивания: есть графа кода /
+    вещества и графа концентрации (слова — ndv_project.is_results_header)."""
+    from ecodoc.development import ndv_project
+    return ndv_project.is_results_header(header)
 
 
 def ingest_ecolog_workbook(path: str | Path, src: "VolumeSources",
@@ -70,6 +129,13 @@ def ingest_ecolog_workbook(path: str | Path, src: "VolumeSources",
     Почему: результаты рассеивания «Эколог» выгружает одной книгой — точки,
     вклады, концентрации на разных листах. Лист, тип которого не распознан,
     идёт в `default`, если этот слот ещё пуст. Возвращает заметки по листам.
+
+    ПЛ-19 (P4-41): в слот результатов рассеивания (default="dispersion")
+    нераспознанный лист идёт, только если его шапка похожа на результаты
+    (графа кода / вещества и графа концентрации — looks_like_results); иначе
+    заметка «тип не распознан (нет граф вещества и концентрации) — не
+    использован», слот пуст, том НДВ «по умолчанию» — черновик. Слоты
+    sources / points / contrib (отдельные файлы) — как раньше.
     """
     from openpyxl import load_workbook
 
@@ -86,6 +152,10 @@ def ingest_ecolog_workbook(path: str | Path, src: "VolumeSources",
         if kind is None:
             if getattr(src, default + "_table"):
                 notes.append(f"лист «{ws.title}»: тип не распознан, пропущен")
+                continue
+            if default == "dispersion" and not looks_like_results(header):
+                notes.append(f"лист «{ws.title}»: тип не распознан (нет граф вещества и "
+                             "концентрации) — не использован")
                 continue
             kind = default
         setattr(src, kind + "_header", header)
@@ -131,6 +201,59 @@ _TYPES = {
             "обоснования размера санитарно-защитной зоны"),
 }
 
+# ПЛ-17 (P7-3, вопрос В-035, умолчание (а) — содержательные тома НДС и СЗЗ
+# в 0.67.0 не делаются): НДС и СЗЗ — КАРКАСЫ. Раньше каркас выходил файлом
+# «том_НДС_<год>.docx» без пометок и утверждал то, чего программа не
+# проверяла («Расчёт рассеивания/обоснование выполнены…», «Нормативы
+# устанавливаются на уровне…», «…считать обоснованными»). Теперь каркас —
+# всегда ЧЕРНОВИК_<имя> с первой строкой-пометкой, а вместо утверждений —
+# «[требуется: …]» по смыслу раздела.
+KARKAS_REASON = "каркас: содержательный том не формируется"
+_KARKAS = {
+    # vtype: (как назван том в пометке, формула аннотации, заголовки и пробелы
+    #         разделов 3–7)
+    "nds": {
+        "label": "НДС",
+        "aim": "в целях установления нормативов допустимых сбросов загрязняющих веществ "
+               "в водные объекты",
+        "annotation": "[требуется: сведения о расчёте нормативов допустимых сбросов "
+                      "(методика, исходные данные, программа) — расчёт программой не выполняется]",
+        "h3": "3. Характеристика выпусков сточных вод",
+        "e3": "[требуется: сведения о выпусках сточных вод]",
+        "h4": "4. Результаты расчёта нормативов допустимых сбросов",
+        "e4": "[требуется: результаты расчёта нормативов допустимых сбросов по выпускам]",
+        "h5": "5. Предлагаемые нормативы допустимых сбросов",
+        "e5": "[требуется: предлагаемые нормативы допустимых сбросов по выпускам и веществам "
+              "с обоснованием]",
+        "e7": "[требуется: выводы по результатам расчёта нормативов допустимых сбросов]",
+        "e_app": "[требуется: протоколы КХА сточных и природных вод, исходные данные расчёта]",
+    },
+    "szz": {
+        "label": "проект СЗЗ",
+        "aim": "в целях обоснования размера санитарно-защитной зоны",
+        "annotation": "[требуется: сведения о расчётах рассеивания загрязняющих веществ и "
+                      "уровней физического воздействия, обосновывающих размер санитарно-защитной "
+                      "зоны, — расчёты программой не выполняются]",
+        "h3": "3. Характеристика источников воздействия",
+        "e3": "[требуется: таблица источников выбросов (инвентаризация или выгрузка УПРЗА)]",
+        "h4": "4. Результаты расчётов рассеивания и уровней физического воздействия",
+        "e4": "[требуется: результаты расчётов рассеивания и физических факторов на границе "
+              "санитарно-защитной зоны и в жилой зоне]",
+        "h5": "5. Предлагаемый размер санитарно-защитной зоны",
+        "e5": "[требуется: предлагаемый размер санитарно-защитной зоны и его обоснование]",
+        "e7": "[требуется: выводы по результатам расчётов, обосновывающих размер "
+              "санитарно-защитной зоны]",
+        "e_app": "[требуется: протоколы измерений, карты изолиний, расчёты физических факторов]",
+    },
+}
+
+
+def karkas_mark(vtype: str) -> str:
+    """Первая строка каркаса НДС / СЗЗ (служебная пометка черновика, ПЛ-17)."""
+    label = _KARKAS.get(vtype, {}).get("label", vtype)
+    return (f"ЧЕРНОВИК — каркас: содержательный том {label} программой не формируется; "
+            "ниже — только реквизиты и загруженные таблицы")
+
 
 def gaps(vtype: str, ctx: ReportContext, src: VolumeSources | None = None) -> list[str]:
     """Чего не хватает тому. Для НДВ — полный перечень по Методике № 581."""
@@ -155,80 +278,178 @@ def _ndv_inputs(src: VolumeSources):
                      appendices=list(src.appendices))
 
 
+def upraza_snapshot(src: VolumeSources, file_name: str | list[str] = "", sha1: str = "",
+                    loaded_at: str = "", ctx: ReportContext | None = None) -> dict | None:
+    """Блок для extra.ndv.uprza из выгрузки УПРЗА этого вызова (ПЛ-18, P3-19):
+    {loaded_at, files, sha1, dispersion_results, calc_points, contrib {header,
+    rows}, sources — пары [№ ИЗАВ, код вещества] отчётной стадии ctx на момент
+    загрузки}; None — записей результатов нет (выгрузка не разобрана).
+    Ключ базы — extra.ndv.uprza (ndv_project.UPRZA_KEY): extra.ndv.upraza уже
+    занят сведениями о программе УПРЗА (п. 3.3.1). Без ctx набор источников не
+    записывается (sources: None) — устаревание выгрузки тогда не проверяется;
+    с ctx без источников — записан пустым, и появление источников делает
+    выгрузку устаревшей."""
+    from ecodoc.development import ndv_project
+    files = [file_name] if isinstance(file_name, str) else list(file_name or [])
+    return ndv_project.uprza_block(_ndv_inputs(src), files, ctx=ctx,
+                                   loaded_at=loaded_at or None, sha1=sha1 or None)
+
+
+def store_results(vtype: str, ctx: ReportContext, src: VolumeSources,
+                  files: list[str] | None = None, *, loaded_at: str | None = None,
+                  sha1: str | None = None) -> dict:
+    """Положить результаты расчёта из выгрузки этого вызова в базу (в памяти:
+    ctx.extra['ndv']['uprza']; сохраняет базу вызывающий — workspace.
+    save_context, не во время приёма). НДВ — ndv_project.store_uprza; НДС и
+    СЗЗ (каркасы) — ничего. Ответ: {saved, records, substances, points, note}."""
+    if vtype != "ndv":
+        return {"saved": False, "records": 0, "substances": 0, "points": 0,
+                "note": "результаты расчёта каркаса НДС / СЗЗ в базу не записываются"}
+    from ecodoc.development import ndv_project
+    return ndv_project.store_uprza(ctx, _ndv_inputs(src), files, loaded_at=loaded_at, sha1=sha1)
+
+
+def draft_reasons(vtype: str, ctx: ReportContext, src: VolumeSources | None = None,
+                  draft: bool | None = None) -> list[str]:
+    """Почему build(vtype, …, draft=draft) соберёт том черновиком (пусто —
+    чистовик либо черновик только по явному draft=True). НДВ: без явного
+    указания — нет результатов расчёта рассеивания (ndv_project.
+    upraza_reasons, ЗБ-42), всегда — устаревшая сохранённая выгрузка УПРЗА
+    (ПЛ-18, P3-19) и страж реквизитов организации; НДС и СЗЗ
+    — каркасы: всегда черновик (ПЛ-17) с причиной KARKAS_REASON (и
+    причинами стража реквизитов, если он их нашёл), при любом draft."""
+    from ecodoc.development import ndv_project
+    if vtype != "ndv":
+        if vtype not in _KARKAS:
+            return []
+        return [KARKAS_REASON] + ndv_project.draft_reasons(ctx)
+    return ndv_project.build_draft_reasons(ctx, _ndv_inputs(src or VolumeSources()), draft)
+
+
+def is_draft(path: str | Path) -> bool:
+    """Собранный том — черновик, по фактическому имени файла: build() сам
+    ставит префикс ЧЕРНОВИК_, когда тело — черновик (имя, переданное уже с
+    префиксом, build() не меняет — тогда спрашивайте draft_reasons())."""
+    from ecodoc.development.ndv_project import DRAFT_PREFIX
+    return Path(path).name.startswith(DRAFT_PREFIX)
+
+
 def build(vtype: str, ctx: ReportContext, src: VolumeSources,
-          out_path: str | Path) -> Path:
+          out_path: str | Path, draft: bool | None = None) -> Path:
     """Собрать том заданного типа (ndv|nds|szz) в .docx.
 
     НДВ собирается полноценным проектом (ndv_project — структура реального
-    проекта по Методике № 581); НДС и СЗЗ — пока каркасом, как раньше.
+    проекта по Методике № 581); НДС и СЗЗ — каркасом, и только черновиком
+    (ПЛ-17, умолчание (а) вопроса В-035): файл ЧЕРНОВИК_<имя> при любом
+    draft, первая строка — karkas_mark(vtype), реквизиты (чужие — прочерком,
+    страж ndv_project.org_problems) и загруженные таблицы; содержательных
+    утверждений нет — на их месте «[требуется: …]» по смыслу раздела.
+
+    draft (только НДВ): None — «по умолчанию» (ЗБ-42, К7): без результатов
+    расчёта рассеивания (выгрузка УПРЗА не загружена и в базе их нет) том
+    выходит черновиком — ЧЕРНОВИК_<имя>, «[требуется: выгрузка … УПРЗА …]» в
+    таблицах 3.5/3.6, служебный лист с причиной; с результатами — чистовиком
+    (если все они размещены по расчётным точкам таблицы 3.4 — иначе черновик
+    с перечнем потерянных точек, ndv_project.unplaced_gap).
+    True / False — явное решение вызывающего (страж реквизитов и устаревшая
+    сохранённая выгрузка УПРЗА — ПЛ-18 — делают том черновиком и при False).
+    Возвращается фактический путь; причины —
+    draft_reasons(), признак — is_draft(путь).
     """
-    from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.shared import Pt
+
+    from ecodoc.core import docx_base
 
     if vtype not in _TYPES:
         raise ValueError(f"Тип тома: {list(_TYPES)}")
     if vtype == "ndv":
         from ecodoc.development import ndv_project
-        return ndv_project.build(ctx, _ndv_inputs(src), out_path)
-    title, subject = _TYPES[vtype]
-    org = ctx.organization
+        return ndv_project.build(ctx, _ndv_inputs(src), out_path, draft=draft)
+    from docx.shared import RGBColor
 
-    doc = Document()
-    doc.styles["Normal"].font.name = "Times New Roman"
-    doc.styles["Normal"].font.size = Pt(12)
+    from ecodoc.development import ndv_project
+    title, _subject = _TYPES[vtype]
+    kk = _KARKAS[vtype]
+    org = ctx.organization
+    # чужие / расходящиеся с выпиской реквизиты — прочерком (тот же страж, что
+    # у тома НДВ); заглушки «[не указано]» — тоже прочерк
+    blocked = ndv_project.blocked_fields(ndv_project.org_problems(ctx))
+
+    def val(attr: str) -> str:
+        return ndv_project.org_value(ctx, attr, blocked)
+
+    doc = docx_base.new_document()                 # А4, TNR 12 (Ф1)
+
+    # — служебная пометка первой строкой (как docx_base.stamp_draft) —
+    mark = doc.add_paragraph("")
+    run = mark.add_run(karkas_mark(vtype))
+    run.bold = True
+    run.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
 
     # — титул —
     h = doc.add_paragraph(title)
     h.alignment = WD_ALIGN_PARAGRAPH.CENTER
     h.runs[0].bold = True
-    p = doc.add_paragraph(f"для {org.name}")
+    p = doc.add_paragraph(f"для {org_display(org)}")
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    for ob in ctx.objects:
+    from ecodoc.core import applicability
+    for ob in applicability.report_objects(ctx):
         po = doc.add_paragraph(f"объект НВОС {ob.code} — {ob.name}")
         po.alignment = WD_ALIGN_PARAGRAPH.CENTER
     doc.add_page_break()
 
     _h(doc, "1. Аннотация")
+    inn = val("inn")
     doc.add_paragraph(
-        f"Настоящий том разработан в целях установления нормативов {subject} "
-        f"для {org.name} (ИНН {org.inn}). Расчёт рассеивания/обоснование выполнены "
-        f"в специализированном ПО; результаты приведены в разделе 4.")
+        f"Настоящий том разработан {kk['aim']} для {org_display(org)}"
+        + (f" (ИНН {inn})" if inn != "—" else "") + ".")
+    doc.add_paragraph(kk["annotation"])
 
     _h(doc, "2. Общие сведения о предприятии")
-    for k, v in [("Наименование", org.name), ("ИНН/КПП", f"{org.inn}/{org.kpp}"),
-                 ("ОГРН", org.ogrn), ("Адрес", org.address),
-                 ("ОКТМО", org.oktmo), ("ОКВЭД", org.okved)]:
+    # у ИП КПП нет — «ИНН: …», у ЮЛ «ИНН/КПП: …/…»
+    ids = (("ИНН", inn) if getattr(org, "is_individual", False)
+           else ("ИНН/КПП", f"{inn}/{val('kpp')}"))
+    for k, v in [("Наименование", org.name), ids,
+                 ("ОГРН" + ("ИП" if getattr(org, "is_individual", False) else ""), val("ogrn")),
+                 ("Адрес", val("address")),
+                 ("ОКТМО", val("oktmo")), ("ОКВЭД", val("okved"))]:
         doc.add_paragraph(f"{k}: {v or '—'}")
 
-    _h(doc, "3. Характеристика источников")
-    _table(doc, src.sources_header, src.sources_table,
-           empty="‹импортировать таблицу источников из «Эколога» (ingest_excel)›")
+    _h(doc, kk["h3"])
+    _table(doc, src.sources_header, src.sources_table, empty=kk["e3"])
 
-    _h(doc, "4. Результаты расчёта рассеивания / обоснования")
-    _table(doc, src.dispersion_header, src.dispersion_table,
-           empty="‹импортировать результаты расчёта из «Эколога»›")
+    _h(doc, kk["h4"])
+    _table(doc, src.dispersion_header, src.dispersion_table, empty=kk["e4"])
 
-    _h(doc, "5. Предлагаемые нормативы")
-    doc.add_paragraph("Нормативы устанавливаются на уровне фактических/расчётных "
-                      "значений, не превышающих гигиенических нормативов на границе "
-                      "СЗЗ/жилой зоны (см. раздел 4).")
+    _h(doc, kk["h5"])
+    doc.add_paragraph(kk["e5"])
 
     _h(doc, "6. Мероприятия по снижению воздействия")
-    doc.add_paragraph("‹перечень мероприятий — при превышении нормативов›")
+    doc.add_paragraph("[требуется: перечень мероприятий — при превышении нормативов]")
 
     _h(doc, "7. Выводы")
-    doc.add_paragraph("На основании выполненных расчётов нормативы " + subject +
-                      " считать обоснованными.")
+    doc.add_paragraph(kk["e7"])
 
     _h(doc, "Приложения (исходники)")
     if src.appendices:
         for i, a in enumerate(src.appendices, 1):
             doc.add_paragraph(f"Приложение {i}. {a}")
     else:
-        doc.add_paragraph("‹протоколы КХА/биотестирования, карты изолиний›")
+        doc.add_paragraph(kk["e_app"])
 
+    # каркас — только черновик: ЧЕРНОВИК_<имя>; двойник без префикса от
+    # прошлой сборки убирается, чтобы рядом не лежал «готовый» том (как
+    # docx_base.devdoc)
     out_path = Path(out_path)
+    prefix = ndv_project.DRAFT_PREFIX
+    if not out_path.name.startswith(prefix):
+        twin = out_path
+        out_path = out_path.with_name(prefix + out_path.name)
+        if twin.is_file():
+            try:
+                twin.unlink()
+            except OSError:                          # открыт в Word — оставить
+                pass
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(out_path)
     return out_path
@@ -240,6 +461,15 @@ def _h(doc, text: str):
 
 
 def _table(doc, header, rows, empty: str):
+    """Таблица выгрузки «Эколога» в каркасе НДС / СЗЗ. Число ячейки — как в
+    документе: запятая, без экспоненты и без хвоста двоичного представления
+    (core.num.doc_text; Х-86, ПЛ-226: str() печатал «0.0012» с точкой и
+    «9e-07»); число, пришедшее строкой («12.5» — объём выпуска из базы,
+    gui/server._discharge_rows; текстовая ячейка выгрузки), — тоже с запятой
+    (ревью ЗП-2 NUM № 3); текст (номер ИЗАВ «0001», код «0301», дата) — как
+    есть."""
+    from ecodoc.core import num
+
     if not rows:
         doc.add_paragraph(empty)
         return
@@ -254,4 +484,4 @@ def _table(doc, header, rows, empty: str):
     for r in rows:
         cells = t.add_row().cells
         for i, c in enumerate(r[:ncol]):
-            cells[i].text = "" if c is None else str(c)
+            cells[i].text = num.doc_text(c)
