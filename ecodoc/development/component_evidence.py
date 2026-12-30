@@ -30,6 +30,64 @@ def _leaf(ctx, src):
     return {"doc": ids[0], "page": page}
 
 
+def source_pages(ctx, lab, evidence=None):
+    """Проверенные пути к листам одной записи. Номер соседнего листа не вычисляется."""
+    if not lab or not isinstance(lab, dict):
+        return []
+    match = re.fullmatch(r"(.+) \(лист ([1-9][0-9]{0,3})\)", str(lab.get("_src") or ""))
+    if not match or str(lab.get("page") or "") != match[2]:
+        return []
+    ev = evidence or Evidence(getattr(ctx, "_loaded_site_dir", None))
+    ids = [doc for doc, item in ev.docs.items() if item.get("file") == match[1]]
+    main = int(match[2])
+    if len(ids) != 1 or not ev.original_pdf(ids[0], main):
+        return []
+    doc, = ids
+    pages = {main: ["Состав"]}
+    for reading in lab.get("readings") or []:
+        if not isinstance(reading, dict):
+            continue
+        page = reading.get("page")
+        if type(page) is int and page > 0 and page != main:
+            if reading.get("protocol_no") and reading["protocol_no"] != lab.get("protocol_no"):
+                continue
+            if reading.get("_src") and reading["_src"] != f"{match[1]} (лист {page})":
+                continue
+            if ev.original_pdf(doc, page):
+                pages[page] = ["Сопоставить"]
+    dates = lab.get("work_dates_confirmed_page")
+    if type(dates) is int and dates in pages:
+        pages[dates].append("Сроки")
+    names = {}
+    for item in lab.get("substances") or []:
+        if not isinstance(item, dict):
+            continue
+        page = item.get("mi_confirmed_page")
+        if type(page) is int and page in pages and item.get("mi") and item.get("name"):
+            names.setdefault(page, []).append(str(item["name"]))
+    result = []
+    for page, roles in pages.items():
+        if page in names:
+            roles.append("Методики")
+        if len(roles) > 1 and roles[0] == "Сопоставить" and page in names:
+            roles.pop(0)
+        result.append(dict(doc=doc, page=page, label=" · ".join(roles), components=names.get(page, [])))
+    return result
+
+
+def _suggestions(lab, rows):
+    """Показать уже прочитанное на той же строке, не распространяя общую МИ."""
+    if lab.get("source_review"):
+        return rows
+    hints = {}
+    for s in lab.get("substances") or []:
+        if not isinstance(s, dict) or s.get("unit") != "%" or not _clean(s.get("mi"), 180):
+            continue
+        key = _key(dict(name=s.get("name"), percent=s.get("value")))
+        hints.setdefault(key, []).append(s["mi"].strip())
+    return [{**r, "suggested": hints[_key(r)][0]} if len(hints.get(_key(r), [])) == 1 else r for r in rows]
+
+
 def _key(row):
     return str(row.get("name", "")).casefold().strip(), ref.parse_value(row.get("percent"))
 
@@ -65,6 +123,31 @@ def review_methods(lab):
                 any(isinstance(s, dict) and not str(s.get("mi") or "").strip() for s in items))
 
 
+def _document_reference(text):
+    """Отличать ссылку на документ от метода, общего слова и указателя на сноску."""
+    value = re.sub(r"\s+", " ", text.casefold())
+    if re.search(r"\b(?:нет|без|отсутств\w*|не\s+(?:предостав\w*|найден\w*|имее\w*|подтверж\w*))\b", value):
+        return False
+    if re.search(r"(?:\*{2}|сноск|неизвест|не указан|нет данн|не представлен|уточнит)", value):
+        return False
+    if re.search(r"(?:^|[\s(])(?:пнд\s*ф|м[вуи]?[-–\s]*\d|методик\w*\s+измер|протокол\b)", value):
+        return False
+
+    name = re.search(r"\b(?:ту|гост|сто|тр|тс|тп|паспорт\w*|регламент\w*|акт\w*|проект\w*|спецификац\w*|"
+                     r"письм\w*|справк\w*|сертификат\w*|инструкц\w*|ведомост\w*|декларац\w*|"
+                     r"накладн\w*|технологическ\w+ карт\w*|черт[её]ж\w*|рецептур\w*|сведени\w*|"
+                     r"техдокументаци\w*|документаци\w*|решени\w*|заключени\w*|раздел)\b", value)
+    significant = re.sub(r"\b(?:стр(?:аница)?|лист|табл(?:ица)?|пункт|п|приложение)\.?\s*№?\s*\d+(?:[.-]\d+)*", "", value)
+    significant = re.sub(r"\b(?:раздел|строк[аи]|граф[ае]|позиция|компонент|глава|рисунок)\s*№?\s*\d+(?:[.-]\d+)*", "", significant)
+    significant = re.sub(r"[\d\s.,]+\s*(?:%|(?:мг|г|кг)\s*/\s*(?:кг|г|т)|процент\w*)", " ", significant)
+    significant = re.sub(r"\b\d{11}\b", "", significant)
+    if not name or not re.search(r"\d", significant):
+        return False
+    if re.fullmatch(r"(?:сведени\w*|техдокументаци\w*|документаци\w*|раздел)", name[0]):
+        return bool(re.search(r"(?:№\s*[\w/-]*\d|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", significant))
+    return True
+
+
 def _validated(rows, decisions, require_document):
     if not rows or not isinstance(decisions, list) or len(rows) != len(decisions):
         return []
@@ -75,6 +158,15 @@ def _validated(rows, decisions, require_document):
         kind = choice.get("kind")
         text = _clean(choice.get("detail"), 180)
         if any(choice.get(k) != line[k] for k in ("name", "percent")):
+            return []
+        if kind == "footnote" and require_document:
+            result.append({**line, "kind": kind, "detail": ""})
+            continue
+        if kind == "protocol" and (not re.search(r"\d", text) or re.search(
+                r"заказчик|сноск|не\s+указан|неизвест|нет\s+(?:данных|методики)|отсутств|протокол\s*№|%|мг\s*/\s*кг",
+                text, re.I)):
+            return []
+        if kind == "document" and not _document_reference(text):
             return []
         if (kind not in ("protocol", "document") or not re.search(r"[а-яёa-z]", text, re.I)
                 or len(re.findall(r"[а-яёa-z0-9]", text, re.I)) < 3):
@@ -87,7 +179,10 @@ def _validated(rows, decisions, require_document):
             return []
         result.append({**line, "kind": kind, "detail": text})
 
-    if require_document and not any(r["kind"] == "document" for r in result):
+    if require_document and not any(r["kind"] in ("document", "footnote") for r in result):
+        return []
+    methods = {r["detail"].casefold() for r in result if r["kind"] == "protocol"}
+    if any(r["detail"].casefold() in methods for r in result if r["kind"] == "document"):
         return []
     return result
 
@@ -132,12 +227,14 @@ def inspect(ctx, code, lab):
         content = [key, src, saved.get("rows")]
         if saved.get("source") == src and saved.get("check") == _signature(content):
             choices = _validated(rows, saved.get("rows"), lab.get("source_review"))
+    partial = any(r["kind"] == "footnote" for r in choices)
     return dict(fkko=code, source=src, leaf=leaf, signature=key, number=proto["number"],
                 date=proto["date"], require_document=bool(lab.get("source_review")),
                 message=lab.get("source_review") or (
                     "Методики распознаны не для всех строк. Сравните с таблицей измерений протокола. "
                     "Одна общая методика может относиться только к первому компоненту."), block=block,
-                confirmed=bool(choices), stale=bool(saved and not choices), rows=choices or rows)
+                confirmed=bool(choices) and not partial, partial=partial, stale=bool(saved and not choices), rows=choices or _suggestions(lab, rows),
+                source_pages=source_pages(ctx, lab) if leaf else [])
 
 
 def decide(ctx, changes):
@@ -162,9 +259,10 @@ def decide(ctx, changes):
                 return [review["block"] or "Сначала устраните расхождение карточки и протокола."], []
             rows = _validated(review["rows"], request.get("rows"), review["require_document"])
             if not rows or request.get("checked") is not True:
-                hint = "Сверьте каждую строку с оригиналом, укажите методику или документ."
+                hint = ("Сверьте каждую строку. Для документа нужны вид и реквизиты, например ТУ с номером. "
+                        "Название методики или слово «заказчик» не заменяет документ.")
                 if review["require_document"]:
-                    hint += " Сноска на документацию требует хотя бы одной ссылки на неё."
+                    hint += " Если реквизитов нет, выберите «Только сноска в расчёте». Сохранится черновик."
                 return [hint], []
             updated[code] = {
                 "signature": review["signature"], "rows": rows, "source": review["source"],
@@ -178,9 +276,15 @@ def decide(ctx, changes):
     return [], changed
 
 
-def source_for(review, component):
-    if review and review["confirmed"]:
+def source_for(review, component, *, allow_partial=False):
+    if review and (review["confirmed"] or (allow_partial and review.get("partial"))):
         return next((r for r in review["rows"] if _key(r) == _key(component)), None)
+
+
+def partial_method(review):
+    return "Сверено по строкам. " + ". ".join(
+        f'{r["name"]} {r["percent"].replace(".", ",")} % — {describe(r, review)}'
+        for r in review["rows"])
 
 
 def method(review):
@@ -196,6 +300,8 @@ def method(review):
 
 
 def describe(line, review):
+    if line["kind"] == "footnote":
+        return f'Сноска на листе {review["leaf"]["page"]} расчёта. Нужен первичный документ'
     if line["kind"] == "document":
         return line["detail"]
     return f'протокол № {review["number"]} от {review["date"]}, {line["detail"]}'

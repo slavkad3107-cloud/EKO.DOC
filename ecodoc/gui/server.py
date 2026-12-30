@@ -2412,6 +2412,9 @@ def _passports_answer(ctx, folder: Path, made: list) -> dict:
     remember_details — как их видела генерация."""
     from ecodoc.development import waste_passport as wp
     from ecodoc.development.document_review import passport_checks, summarize
+    from ecodoc.development.component_evidence import source_pages
+    from ecodoc.core.payment_evidence import Evidence
+    evidence = Evidence(getattr(ctx, "_loaded_site_dir", None))
     ready_p, draft_p = wp.drafts([Path(p) for p in made])
     index = wp.passport_index(ctx)
 
@@ -2425,6 +2428,9 @@ def _passports_answer(ctx, folder: Path, made: list) -> dict:
         if proto.get("number"):
             r["protocol"] = str(proto["number"])
             r["method_doc"] = str(proto.get("method_doc") or "")
+        links = (d.get("_row_review") or {}).get("source_pages") or source_pages(ctx, d.get("_lab_record"), evidence)
+        if links:
+            r["source_pages"] = links
         if d.get("_protocol_conflict"):
             r["protocol_conflict"] = d["_protocol_conflict"]
         if draft:
@@ -2599,6 +2605,9 @@ def _composition_answer(ctx, folder: Path, made: list) -> dict:
     from ecodoc.core.waste_agg import norm_fkko
     from ecodoc.development import waste_composition as wc
     from ecodoc.development.document_review import composition_checks, summarize
+    from ecodoc.development.component_evidence import source_pages
+    from ecodoc.core.payment_evidence import Evidence
+    evidence = Evidence(getattr(ctx, "_loaded_site_dir", None))
     items = {}
     for it in wc.prepared(ctx):
         code = norm_fkko(wc.printed_code_name(it)[0])
@@ -2615,6 +2624,8 @@ def _composition_answer(ctx, folder: Path, made: list) -> dict:
         if lab:
             r["protocol"] = wc.protocol_requisites(ctx, lab)["number"]
             r["method_doc"] = "; ".join(wc.protocol_mis(lab))
+            if links := source_pages(ctx, lab, evidence):
+                r["source_pages"] = links
         if it.get("protocol_conflict"):
             r["protocol_conflict"] = it["protocol_conflict"]
         if p.name.startswith(wc.DRAFT_PREFIX):

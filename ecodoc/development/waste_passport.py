@@ -816,7 +816,7 @@ def _details(ctx: ReportContext, w: WasteFlow, *, composition_record: dict | Non
              protocol_basis._key(protocol_basis.document(lab)["number"]))):
         state = component_evidence.inspect(ctx, code, lab)
         if manual or d["_protocol_conflict"]:
-            state.update(confirmed=False, block="Сначала сверьте состав и реквизиты протокола с карточкой.")
+            state.update(confirmed=False, partial=False, block="Сначала сверьте состав и реквизиты протокола с карточкой.")
         d["_row_review"] = state
         if not state["confirmed"] and not state["require_document"]:
             gaps.append(state["message"])
@@ -2548,6 +2548,9 @@ def _build(org: Organization, w: WasteFlow, hazard: int, d: dict,
     basis = d.get("basis") or ""
     if d.get("_source_review"):
         method, basis = "Уточнить по строкам листа расчёта", ""
+        if (review := d.get("_row_review")) and review.get("partial"):
+            from .component_evidence import partial_method
+            method = partial_method(review)
     if basis and basis not in method:
         method = f"{method} ({basis})"
 

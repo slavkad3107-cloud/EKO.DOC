@@ -344,6 +344,8 @@ def prepared(ctx: ReportContext) -> list[dict]:
         if lab and review.get("confirmed"):
             lab = {**lab, "_row_review": review}
             lab.pop("source_review", None)
+        elif lab and review.get("partial"):
+            lab = {**lab, "_partial_review": review}
         manual = basis.get("_comp_kind") == "manual"
         if manual:
 
@@ -1275,13 +1277,13 @@ def _results_table_protocol(doc, body: list[dict], total: float, req: dict,
 
 
             source, mi = "Лист расчёта, сверить источник", ""
-        if review := lab.get("_row_review"):
-            from .component_evidence import source_for
-            entry = source_for(review, c)
+        if review := lab.get("_row_review") or lab.get("_partial_review"):
+            from .component_evidence import source_for, describe
+            entry = source_for(review, c, allow_partial=True)
             if not entry:
                 raise ValueError("Состав изменился после сверки источников. Повторите сверку.")
-            if entry["kind"] == "document":
-                source, mi = entry["detail"], ""
+            if entry["kind"] in ("document", "footnote"):
+                source, mi = describe(entry, review), ""
             else:
                 source, mi = "Протокол " + _proto_ref(req), entry["detail"]
         _set(t2.cell(i, 4), mi, AL.CENTER)

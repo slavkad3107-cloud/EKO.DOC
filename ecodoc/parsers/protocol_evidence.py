@@ -29,17 +29,25 @@ def _code(text):
     return code
 
 
-def _cells(img, data, pt):
-    """Перечитать только графу МИ сложных двухстрочных ячеек за графой %."""
+def _short_method(entry):
+    """Когда OCR не прочёл название, проверяем границы и три ячейки этой строки."""
+    prefix, _, suffix = entry
+    code = _code(suffix)
+    return code if code.startswith("М-") and not re.search("[а-яё]", prefix, re.I) else ""
+
+
+def _cells(img, data, pt, entries=()):
+    """Связать графы названия, значения и МИ по горизонтальным линиям одной строки."""
     gray = img.convert("L")
     mask = gray.point(lambda v: 255 if v < pt._GRID_DARK else 0)
     lines = pt._h_lines(mask)
     lang = pt._tess_lang()
     found = {}
-    for i, word in enumerate(data.get("text", [])):
-        if word != "%":
-            continue
-        x, y = int(data["left"][i]), int(data["top"][i]) + int(data["height"][i]) // 2
+
+
+    points = ((int(data["top"][i]) + int(data["height"][i]) // 2, int(data["left"][i]))
+              for i, word in enumerate(data.get("text", [])) if word == "%")
+    for y, x in sorted(points):
         borders = pt._v_lines_in_row(mask, x, img.width, y - 18, y + 17)
         if len(borders) != 3:
             continue
@@ -51,15 +59,19 @@ def _cells(img, data, pt):
         b = min((v for v in ys if v > y), default=y)
         if not 22 <= b-a <= 170 or (a, b) in found:
             continue
+        index = len(found)
         found[a, b] = ""
-        if b-a < 65:
+        short = _short_method(entries[index]) if index < len(entries) else ""
+        if b-a < 65 and not short:
             continue
 
         codes = Counter()
-        for inset, ratio in ((6, 1), (4, .80), (0, .80), (0, .75), (0, .81)):
+        boxes = ((6, 1), (4, 1)) if short else ((6, 1), (4, .80), (0, .80), (0, .75), (0, .81))
+        for inset, ratio in boxes:
             box = (left+inset, a+inset, left+int((right-left)*ratio)-inset, b-inset)
             candidate = _code(pt._tess(gray.crop(box), lang, config="--psm 6"))
-            if candidate.startswith("ПНД Ф ") and "(изд." in candidate:
+            if (short and candidate == short) or (
+                    not short and candidate.startswith("ПНД Ф ") and "(изд." in candidate):
                 codes[candidate] += 1
         repeated = [code for code, count in codes.items() if count >= 2]
         if len(repeated) == 1:
@@ -76,12 +88,20 @@ def _cells(img, data, pt):
                     bottom = min((v for v in ys_local if v > y), default=y)
                     if bottom - top < 18:
                         return ""
-                    part = gray.crop((x1+5, top+5, x2-5, bottom-5))
+                    inset = 6 if short else 5
+                    part = gray.crop((x1+inset, top+inset, x2-inset, bottom-inset))
+                    if short:
+                        part = pt._trim_dark_borders(part)
                     return pt._tess(part, lang, config="--psm 6").strip()
                 title = reread(prior[-2], prior[-1])
                 value = re.match(r"^(\d{1,3}[.,]\d+)\s*(?:±|\+|=)", reread(unit_end, left))
                 if title and value:
                     cell.update(name=title, raw=value[1])
+
+
+            if short and (not cell.get("raw") or Decimal(cell["raw"].replace(",", ".")) !=
+                          Decimal(entries[index][1].replace(",", "."))):
+                continue
             found[a, b] = cell
     return [found[key] for key in sorted(found)]
 
@@ -126,13 +146,28 @@ def evidence(img, data, rows, page_text):
         return None
     start, end = _dates(rows, img, data, pt)
     entries = [m.groups() for line in rows if (m := _ROW.match(line))]
-    extra = _cells(img, data, pt) if len(entries) > 1 and re.search(r"массов|пнд", own, re.I) else []
+    extra = []
+    if len(entries) > 1 and (re.search(r"массов|пнд", own, re.I) or any(map(_short_method, entries))):
+        extra = _cells(img, data, pt, entries)
     return {"no": no, "date": date, "start": start, "end": end, "entries": entries,
             "cells": extra if len(extra) == len(entries) else [], "text": page_text}
 
 
 def _key(name):
     return re.sub(r"[^а-яa-z0-9]", "", str(name).lower().replace("ё", "е"))
+
+
+def _cell_title_matches(row, cell, ambiguous):
+    title = _key(cell.get("name", ""))
+    name = _key(row["name"])
+    if title == name:
+        return bool(name)
+
+
+    if ambiguous or not cell.get("raw") or not name.startswith("массоваядоля"):
+        return False
+    suffix = name[len("массоваядоля"):]
+    return len(suffix) >= 3 and bool(re.fullmatch(r"массовая[дл]о[лп]я" + re.escape(suffix), title))
 
 
 def _matches(item, prefix, raw, index):
@@ -204,14 +239,14 @@ def apply(rec, by_page):
                 codes.add(_code(suffix))
         cell = ev["cells"][i] if ev["cells"] else None
         if cell:
-            if cell.get("raw") and _key(cell["name"]) == _key(row["name"]):
+            same_title = _cell_title_matches(row, cell, ambiguous)
+            if cell.get("raw") and same_title:
                 if Decimal(cell["raw"].replace(",", ".")) != Decimal(str(row["value"])):
                     continue
                 matched = True
 
 
-            if _key(cell.get("name", "")) == _key(row["name"]) or (
-                    not ambiguous and not cell.get("name")):
+            if same_title or (not ambiguous and not cell.get("name")):
                 codes.add(cell["code"])
         if not matched:
             continue

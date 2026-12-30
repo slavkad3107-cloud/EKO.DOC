@@ -118,12 +118,12 @@ def _composition(ctx, evidence):
             converted = _mg_kg(format(pct, "f") if pct else "0") if valid else ""
             inputs = _qty(raw, unit or "без единицы")
             origin = ""
-            if decision and decision["confirmed"]:
+            if decision and (decision["confirmed"] or decision.get("partial")):
                 from ecodoc.development.component_evidence import describe, source_for
                 from .waste_refdata import normalize_components
                 normalized, _ = normalize_components([dict(name=sub.get("name"), percent=raw, unit=unit)],
                                                      rescale=False)
-                entry = source_for(decision, normalized[0]) if normalized else None
+                entry = source_for(decision, normalized[0], allow_partial=True) if normalized else None
                 if entry:
                     origin = describe(entry, decision)
             rows.append(_item(_join(lab.get("fkko"), lab.get("protocol_no"), lab.get("date"), sub.get("name")),

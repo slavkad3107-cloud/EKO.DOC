@@ -5,6 +5,7 @@ import re
 
 from .component_evidence import _leaf, _signature, _site_id
 from ecodoc.core import waste_refdata as ref
+from ecodoc.core.site_profile import distinct_codes
 from ecodoc.core.waste_agg import norm_fkko
 
 KEY = "sampling_decisions"
@@ -35,26 +36,42 @@ def _identity(ctx, code, lab):
     signature = _signature([_site_id(site), org.inn, org.name, org.address, ctx.extra.get("site_name"),
                             current, code, src, leaf, lab["protocol_no"], lab.get("sample_id"),
                             lab.get("customer_inn"), raw])
+
+
+
+    binding = _signature([_site_id(site), org.inn, org.name, ctx.extra.get("site_name"),
+                          sorted(distinct_codes(ctx)), code, src, leaf, lab["protocol_no"],
+                          lab.get("sample_id"), lab.get("customer_inn"), raw])
     details = ctx.extra.get("waste_details")
     stored = [c.get("site_address") for k, c in (details.items() if isinstance(details, dict) else ())
               if norm_fkko(k) == code and isinstance(c, dict) and c.get("site_address")]
     free = not any(addr != org.address for addr in stored)
-    return dict(fkko=code, signature=signature, number=str(lab["protocol_no"]),
+    return dict(fkko=code, signature=signature, binding=binding, number=str(lab["protocol_no"]),
                 source=src, leaf=leaf, place=raw[:600], site=current,
                 can_use_both=free and (not current or ref.site_address_source(ctx) == "org"))
 
 
 def _choice(row, saved):
-    if (row and isinstance(saved, dict) and row["signature"] == saved.get("signature")
-            and _valid(saved.get("address")) and saved.get("use") in ("sample", "both")
-            and (saved["use"] == "sample" or row["can_use_both"])):
-        return saved
-    return {}
+    if (not row or not isinstance(saved, dict) or not _valid(saved.get("address"))
+            or saved.get("use") not in ("sample", "both")):
+        return {}
+
+
+    key = "binding" if "binding" in saved else "signature"
+    if row[key] != saved.get(key):
+        return {}
+    if saved["use"] == "both" and not row["can_use_both"]:
+
+
+        return dict(saved, use="sample")
+    return saved
 
 
 def confirmed(ctx, code, lab):
     choices = ctx.extra.get(KEY)
     if not isinstance(choices, dict) or not choices.get(code):
+        return {}
+    if sum(norm_fkko(w.fkko_code) == code for w in ctx.wastes) != 1:
         return {}
     return _choice(_identity(ctx, code, lab), choices.get(code))
 
@@ -105,7 +122,8 @@ def decide(ctx, requests):
             return ["Проверьте место отбора по оригиналу и подтвердите введённый адрес."], []
         if use not in ("sample", "both") or (use == "both" and not row["can_use_both"]):
             return ["Место образования уже задано. Измените его в карточке отхода или площадки."], []
-        updated[code] = dict(address=address.strip(), signature=row["signature"], use=use)
+        updated[code] = dict(address=address.strip(), signature=row["signature"],
+                             binding=row["binding"], use=use)
     if updated:
         ctx.extra[KEY] = updated
     else:

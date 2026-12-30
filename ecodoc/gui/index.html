@@ -9442,7 +9442,7 @@ function renderPassportSettings(st){
   }
   if (st.sampling_reviews?.length){
     h+='<details class="dsec"><summary>Подтвердить место отбора по оригиналу · '+st.sampling_reviews.length+'</summary>'+
-       '<p>Проверьте текст по листу протокола. По умолчанию правка попадёт только в справку. Место образования в паспорте можно заполнить отдельно, когда оно совпадает с местом пробы и ещё не задано.</p>';
+       '<p>Проверьте текст по листу протокола. По умолчанию правка попадёт только в справку. Место образования в паспорте можно заполнить отдельно, когда оно совпадает с местом пробы и ещё не задано. Если позже задать адрес образования, он появится в паспорте, а сверенное место пробы останется в справке.</p>';
     for (const [i,r] of st.sampling_reviews.entries()){
       if(r.blocked){
         h+='<p><b>'+esc(r.fkko)+' · '+esc(r.number)+'</b> '+esc(r.blocked)+'</p>';
@@ -9498,24 +9498,28 @@ function renderPassportSettings(st){
     h+='</fieldset>';
   }
   for (const [i,r] of (st.row_reviews||[]).entries()){
-    const source=esc(r.source), link=r.leaf?'<a class="link" target="_blank" rel="noopener noreferrer" href="/source?'+
-      esc(new URLSearchParams({org:ORG,site:SITE,doc:r.leaf.doc,page:r.leaf.page}).toString())+'">Открыть лист '+r.leaf.page+'</a>':'';
+    const source=esc(r.source), link=labPageLinks(r);
     h+='<fieldset class="dsec" style="min-width:0;overflow-wrap:anywhere" data-review-index="'+i+'">'+
        '<legend><b>'+esc(r.fkko)+' · '+esc(r.name)+'</b></legend><h4>Источники по компонентам</h4>'+
        '<div>'+esc(r.message)+'</div><p>'+source+' '+link+'</p>';
     if (r.stale) h+='<div class="issue warning">Условия изменились. Прежняя сверка больше не применяется.</div>';
     if (r.block) h+='<p class="issue warning">'+esc(r.block)+'</p>';
     else {
-      h+='<p class="hint">Для анализа укажите методику с листа. Для документации укажите реквизиты или точную ссылку на документ, отмеченный в сноске.</p>';
+      h+='<p class="hint">Для анализа укажите методику из протокола. Для документации укажите вид документа и его реквизиты.'+
+        (r.require_document?' Если в расчёте есть только сноска, сохраните её отдельно. До получения документа останется черновик.':'')+'</p>';
+      const options=[["","Выберите источник"],["protocol","Протокол № "+r.number],["document","Документация заказчика"]];
+      if(r.require_document) options.push(["footnote","Только сноска в расчёте"]);
       for(const row of r.rows){
+        const hint=row.suggested?' <span class="hint">Распознано · '+esc(row.suggested)+'</span>':"";
         h+='<div class="fgrid" style="grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr));align-items:center;margin-bottom:8px" data-proof-line>'+
-          '<b>'+esc(row.name)+' · '+esc(row.percent.replace(".",","))+' %</b>'+
+          '<b>'+esc(row.name)+' · '+esc(row.percent.replace(".",","))+' %'+hint+'</b>'+
           '<select aria-label="Источник для '+esc(row.name)+'" data-row-check '+(r.confirmed?'':'data-pending')+'>'+
-          stOptions([["","Выберите источник"],["protocol","Протокол № "+r.number],["document","Документация заказчика"]],row.kind||"")+'</select>'+
-          '<input aria-label="Методика или документ" maxlength="180" placeholder="Методика или документ" value="'+esc(row.detail||"")+'"></div>';
+          stOptions(options,row.kind||(row.suggested?"protocol":""))+'</select>'+
+          '<input aria-label="Методика или документ" maxlength="180" placeholder="Методика или документ" value="'+esc(row.detail||row.suggested||"")+'"'+
+          (row.kind==="footnote"?" disabled":"")+'></div>';
       }
       h+='<label><input type="checkbox" data-checked> Сверил каждую строку с оригиналом</label>';
-      if(r.confirmed) h+='<div><b style="color:var(--acc)">Сверка сохранена.</b> <label><input type="checkbox" data-undo> Снять подтверждение</label></div>';
+      if(r.confirmed||r.partial) h+='<div><b>'+(r.partial?'Сноска сохранена. Требуется документ, выдача остаётся черновой.':'Сверка сохранена.')+'</b> <label><input type="checkbox" data-undo> Снять подтверждение</label></div>';
     }
     h+='</fieldset>';
   }
@@ -9599,10 +9603,10 @@ async function savePassportSettings(btn){
     if (r.block) continue;
     const rows=Array.from(el.querySelectorAll("[data-proof-line]"),(x,j)=>({
       name:r.rows[j].name,percent:r.rows[j].percent,
-      kind:x.querySelector("select").value,detail:x.querySelector("input").value.trim()
+      kind:x.querySelector("select").value,detail:x.querySelector("select").value==="footnote"?"":x.querySelector("input").value.trim()
     }));
-    if (!undo && !checked && rows.every((x,j)=>x.kind===(r.rows[j].kind||"") && x.detail===(r.rows[j].detail||""))) continue;
-    if(!undo && (!checked || rows.some(x=>!x.kind || !x.detail))){
+    if (!undo && !checked && rows.every((x,j)=>x.kind===(r.rows[j].kind||(r.rows[j].suggested?"protocol":"")) && x.detail===(r.rows[j].detail||r.rows[j].suggested||""))) continue;
+    if(!undo && (!checked || rows.some(x=>!x.kind || (!x.detail && x.kind!=="footnote")))){
       notify("Сверьте компоненты по оригиналу, заполните каждую строку и поставьте отметку о проверке.", "warn", 8000);
       el.scrollIntoView({block:"center"});return;
     }
@@ -9645,8 +9649,23 @@ async function savePassportSettings(btn){
 }
 // подробности ответа devdoc этапа 2: готовые / черновики с причиной /
 // не выпускаемые / комплекты / расчёты / чего не хватает
+document.addEventListener("change", e=>{
+  if(!e.target.matches?.("select[data-row-check]")) return;
+  const input=e.target.closest("[data-proof-line]").querySelector("input");
+  input.disabled=e.target.value==="footnote";
+  input.placeholder=input.disabled?"Нужен первичный документ":e.target.value==="document"?"Вид документа и реквизиты":"Методика из протокола";
+});
+function labPageLinks(r){
+  return (r.source_pages || []).map(p=>{
+    const params=new URLSearchParams({org:ORG,site:SITE,doc:p.doc,page:p.page});
+    const names=(p.components||[]).join(", ");
+    const hint=names ? "Методики по компонентам · "+names : p.label;
+    return '<a class="link" style="margin-right:12px" target="_blank" rel="noopener noreferrer" href="/source?'+
+      esc(params.toString())+'" title="'+esc(hint)+'">'+esc(p.label)+' · лист '+esc(String(p.page))+'</a>';
+  }).join("");
+}
 function stage2DetailsHtml(j, kind){
-  const lab = r => `<b>${esc(r.fkko_fmt || "")}</b> ${esc(r.name || "")}`;
+  const lab = r => `<b>${esc(r.fkko_fmt || "")}</b> ${esc(r.name || "")}` + (r.source_pages?.length ? '<div class="hint">'+labPageLinks(r)+'</div>' : "");
   const li = (html, cls) => `<li${cls ? ` class="issue ${cls}"` : ""}>${html}</li>`;
   const sec = (title, rows, color, open) => rows.length
     ? `<details class="dsec"${open ? " open" : ""}><summary style="cursor:pointer;color:var(--${color})">${title} (${rows.length})</summary>` +
