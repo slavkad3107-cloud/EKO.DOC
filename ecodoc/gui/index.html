@@ -281,7 +281,13 @@ html{scroll-padding-top:112px}
 #work-state{font-size:13px;background:#dfeee6;color:#19543c;padding:4px 9px;border-radius:6px}
 #work-state.pending{background:#ffefd1;color:#784307}
 #work-strip #work-save{font-size:13px;font-weight:600}
-#work-strip[hidden],.grid-actions[hidden]{display:none}
+#work-strip[hidden],.grid-actions[hidden],#report-return[hidden]{display:none}
+#report-return{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;grid-column:1/-1;
+  border-top:1px solid #bdd6c8;padding-top:5px;font-size:13px}
+#report-return span{flex:1 1 190px}
+#work-strip #report-recheck{background:var(--acc);padding:5px 9px;border-radius:6px;color:white}
+#work-strip #report-recheck:disabled{background:#687b77}
+[data-report-focus]:focus{outline:3px solid #137959;outline-offset:1px}
 .route button,.grid-actions button{background:#fff;border:1px solid #bdcfc5;border-radius:6px;padding:6px 10px;color:#175d39;font-size:13px;cursor:pointer}
 .route button:hover,.grid-actions button:hover{background:#e8f5ee}
 .route{align-items:center;gap:6px}
@@ -338,6 +344,11 @@ table.view-sized :is(td,th) :is(input:not([type=checkbox]),select,textarea){min-
     <span id="work-state" role="status"></span>
     <button type="button" id="work-folder" onclick="openWorkFolder()"></button>
     <button type="button" id="work-save" onclick="saveCtx()">Сохранить</button>
+    <div id="report-return" hidden>
+      <span id="report-field" role="status"></span>
+      <button type="button" onclick="returnToReport(false)">К отчёту</button>
+      <button type="button" id="report-recheck" onclick="returnToReport(true)">Сохранить и проверить</button>
+    </div>
   </div>
   <dialog class="pay-picker" id="view-editor" aria-labelledby="view-title">
     <form id="view-settings">
@@ -1037,13 +1048,15 @@ let ORG = "", SITE = "", META = null;
 // ── глобальный тост: результат сохранения/удаления виден с любой вкладки ──
 // (раньше «Сохранить» из ОРГАНИЗАЦИИ писал ошибку в #data-msg на ОБЪЕКТЕ —
 // пользователь её не видел и генерировал формы по старым реквизитам)
-function notify(text, kind, ms){
+function notify(text, kind, ms, reportCode){
   const box = document.getElementById("toasts");
   if (!box) return;
-  for (const old of box.children) if (old.textContent===text) old.remove();
+  for (const old of Array.from(box.children))
+    if (old.textContent===text || (reportCode && old.dataset.reportCode===reportCode)) old.remove();
   const t = document.createElement("div");
   t.className = "toast " + (kind === "err" ? "err" : kind === "warn" ? "warn" : "ok");
   t.textContent = text;
+  if (reportCode) t.dataset.reportCode = reportCode;
   t.onclick = () => t.remove();
   box.appendChild(t);
   setTimeout(() => t.remove(), ms || (kind === "err" ? 6000 : 4000));
@@ -1725,6 +1738,10 @@ let selectionId = 0;
 function resetSelection(){
   leaveDraft();
   ++selectionId;
+  if (typeof closeReportField === "function") closeReportField();
+  // Проверка и ссылки на результат принадлежат только прежней площадке.
+  for (const el of document.querySelectorAll('.form-card [id^="iss-"]')) el.replaceChildren();
+  for (const el of document.querySelectorAll('.form-card .genres, #toasts [data-report-code]')) el.remove();
   if (typeof clearPassportState === "function") clearPassportState();
   clearWasteJournal();
   document.querySelector("main").inert = false;
@@ -3245,6 +3262,8 @@ function siteCardHtml(ctx){
     '<option value="none" '+(airPresence==="none"?"selected":"")+'>Проверено, источников нет</option></select>'+
     '<div class="hint">Для инвентаризации проверьте все объекты площадки, включая транспорт и технику. '+
     'IV категория сама по себе от инвентаризации не освобождает.</div></div>';
+  h += fld("Район Санкт-Петербурга для кадастра", "district", _scStr(ex.district), "Например, Приморский район",
+    "Сверьте с адресом объекта. Оставьте пустым, если район определяется по адресу или ОКТМО.");
   h += fld("Фактический адрес площадки", "site_address", _scStr(ex.site_address), "Регион, населённый пункт, улица, дом или участок",
            "Редактирование этого поля не меняет юридический адрес и название папки.")+
     '<div class="fld"><label>Источник адреса при расхождении</label>'+
@@ -8275,6 +8294,9 @@ function renderWaterTab(){
   // сведения о воде из ООС (только чтение, с источником) — пользователь видит,
   // что они в базе есть и «Сохранить» их не трогает (ПЛ-54)
   h += waterOosHtml((CTX.extra || {}).water);
+  h += '<div class="hint">Водоучёт за ' + esc((typeof workYear === "string" && workYear) || CTX.period?.year || "выбранный") +
+    ' год. Чтобы сменить период, сначала сохраните правки. Затем измените год в «Отчётности» и сохраните ещё раз. '+
+    'При возврате к этому году его объёмы восстановятся.</div>';
   h += tableSection("Забор воды, тыс. м³/год", "_wintake", CTX._wintake||[],
     [["name","Источник"],["type","Тип"],["volume","Объём, тыс. м³",,"num"]]);
   h += tableSection("Водоотведение, тыс. м³/год", "_wdischarge", CTX._wdischarge||[], DISCHARGE_COLS);
@@ -8931,8 +8953,12 @@ async function saveCtx(){
     foldPollutants();
     const waterDrop = foldWater();
     if (CTX.period) CTX.period.quarter = null;   // формы годовые; квартал убран из UI
+    // В запрос уходят только сохранённые поля. При отказе сервера или
+    // обрыве связи следующий ввод должен сохранить месяцы и вещества.
+    const submitted = {...CTX};
+    seedWater();
     const r = await post("context_save",
-      {org:ORG, site:SITE, context:CTX, version:CTX_VERSION, water_drop:waterDrop});
+      {org:ORG, site:SITE, context:submitted, version:CTX_VERSION, water_drop:waterDrop});
     if (id !== selectionId){ spin("sp-data",0); return; }
     // любая ошибка сервера (конфликт версий, идёт приём, битые данные) —
     // красный тост + alert, «Сохранено» НЕ пишем, правки остаются на экране
@@ -8971,6 +8997,7 @@ async function saveCtx(){
     if (r.note) notify(r.note, "warn", 10000);
     // реквизит, введённый вручную, расходится с документом (ПЛ-228)
     for (const w of (r.warnings||[])) notify(w, "warn", 10000);
+    return true;
   }catch(e){
     // post() бросает при {error} в ответе — конфликт версий приходит сюда же
     if (id!==selectionId) return;
@@ -9518,10 +9545,13 @@ function renderPassportSettings(st){
           '<input aria-label="Методика или документ" maxlength="180" placeholder="Методика или документ" value="'+esc(row.detail||row.suggested||"")+'"'+
           (row.kind==="footnote"?" disabled":"")+'>'+
           '<div data-doc-area style="grid-column:1/-1">'+
-          (row.kind==="document"?componentDocumentHtml(st,r,row.attachment):'')+'</div></div>';
+          (row.kind==="document"?componentDocumentHtml(st,r,row.attachment):'')+'</div>'+
+          (row.verification?'<div style="grid-column:1/-1" data-doc-match class="'+
+             (row.verification.status==="matched"?"hint":"issue warning")+'">'+esc(row.verification.message)+
+             (row.verification.fragment?'<br>Фрагмент PDF · '+esc(row.verification.fragment):'')+'</div>':'')+'</div>';
       }
       h+='<label><input type="checkbox" data-checked> Сверил каждую строку с оригиналом</label>';
-      if(r.confirmed||r.partial) h+='<div><b>'+(r.needs_attachment?'Реквизиты сохранены. Для подтверждения нужен доступный лист документа. Оба файла остаются черновиками.':r.partial?'Сноска сохранена. Требуется документ, выдача остаётся черновой.':'Сверка сохранена.')+'</b> <label><input type="checkbox" data-undo> Снять подтверждение</label></div>';
+      if(r.confirmed||r.partial) h+='<div><b>'+(r.mismatch?'Текст сохранён для уточнения. Реквизиты не подтверждены, выдача остаётся черновой.':r.needs_attachment?'Реквизиты сохранены. Для подтверждения нужен доступный лист документа. Оба файла остаются черновиками.':r.partial?'Сноска сохранена. Требуется документ, выдача остаётся черновой.':'Сверка сохранена.')+'</b> <label><input type="checkbox" data-undo> Снять подтверждение</label></div>';
     }
     h+='</fieldset>';
   }
@@ -9640,7 +9670,11 @@ async function savePassportSettings(btn){
     saved = (r.saved || []).length;
     STAGE2 = r; STAGE2_KEY = ORG + "|" + SITE + "|" + (r.version || CTX_VERSION); STAGE2_ERR = "";
     renderStage2State();
-    msg = saved ? "Настройки сохранены. Сформируйте паспорта и справки заново." : "Без изменений";
+    const pendingDoc=(r.row_reviews||[]).find(row=>save.component_evidence?.[row.fkko] && row.mismatch);
+    msg = pendingDoc ? "Правка сохранена. Проверьте реквизиты в строке состава. Выдача остаётся черновой." :
+      saved ? "Настройки сохранены. Сформируйте паспорта и справки заново." : "Без изменений";
+    if(pendingDoc) notify(msg,"warn",8000);
+    else
     notify(saved ? `Настройки паспортов сохранены (${saved})` : "Настройки паспортов не изменились", "ok", 4000);
   }catch(e){
     if (generation !== selectionId) return;
@@ -9657,6 +9691,16 @@ async function savePassportSettings(btn){
 }
 // подробности ответа devdoc этапа 2: готовые / черновики с причиной /
 // не выпускаемые / комплекты / расчёты / чего не хватает
+function clearComponentMatch(e){
+  const line=e.target.closest?.("[data-proof-line]");
+  if(!line) return;
+  const note=line.querySelector("[data-doc-match]");
+  if(note) note.textContent="Реквизиты изменены. Сверьте строки и сохраните для повторной проверки.";
+  const box=line.closest("[data-review-index]").querySelector("[data-checked]");
+  if(box) box.checked=false;
+}
+document.addEventListener("input",clearComponentMatch);
+document.addEventListener("change",e=>{if(e.target.matches?.("select[data-row-check],select[data-component-doc]")) clearComponentMatch(e)});
 function componentDocumentHtml(st,r,proof){
   const docs=(st.component_documents||[]).filter(d=>d.doc!==r.leaf?.doc);
   if(!docs.length) return '<div class="hint">Загрузите PDF документа заказчика в эту площадку. Реквизиты можно сохранить сейчас.</div>';
@@ -9962,7 +10006,10 @@ function renderGaps(mod){
         '</tbody></table></div>';
     // валидация: ошибки всегда на виду, длинный хвост предупреждений (балансы
     // по каждому коду) — свёрнут, иначе блок «чего не хватает» тонет в них
-    for (const e of errs) h += `<div class="issue error">✖ ${esc(e)}</div>`;
+    for (const e of errs){
+      const field=String(e).match(/^\[([^\]]+)\]/)?.[1];
+      h += `<div class="issue error">✖ ${esc(e)}${field ? reportFieldButtons(code,{field}) : ""}</div>`;
+    }
     const wh = warns.map(w => `<div class="issue warning">⚠ ${esc(w)}</div>`);
     if (wh.length > 5)
       h += wh.slice(0, 3).join("") + `<details><summary class="hint" style="cursor:pointer">ещё предупреждений: ${wh.length - 3}</summary>${wh.slice(3).join("")}</details>`;
@@ -9977,6 +10024,9 @@ function renderGaps(mod){
   box.innerHTML = `<div class="dsec"><div class="row" style="margin:0 0 4px"><h4 style="margin:0">Чего не хватает для генерации`+
     `${nBad ? ` <span class="cnt">${nBad}</span>` : ' <span class="cnt zero">0</span>'}</h4>`+
     `<button class="b sec sm" onclick="loadGaps('${mod}', true)">↻ Обновить</button></div>${h}</div>`;
+  const focused=document.activeElement?.closest?.(".form-card");
+  if (focused && focused.closest(".mod")===box.closest(".mod"))
+    document.activeElement.scrollIntoView({behavior:"instant",block:"center"});
 }
 // значение, введённое в блоке «чего не хватает»: через candidate_manual (сервер
 // пишет в поле по адресу и помнит, что это ввод пользователя)
@@ -10177,13 +10227,103 @@ async function doWasteSummary(btn){
 }
 // замечания генерации/проверки: пометка источника в [скобках] («ставки»,
 // «титул», поле); у замечания про ставки — кнопка «Обновить ставки из интернета»
+// Переход не перечитывает карточку. Для двух разных ОКТМО берём режим титула отчёта.
+function reportFieldRoutes(code, field, context){
+  if (code === "2tp-waste"){
+    if (field === "ОГРН" || field === "ОГРНИП") return [["org","ogrn",field+" организации"]];
+    if (field === "ОКТМО"){
+      const mode=String(context?.extra?.tp2_waste?.title_oktmo||"").trim().toLowerCase();
+      return mode==="object" ? [["obj","objects","ОКТМО объекта","oktmo"]] : [["org","oktmo","ОКТМО организации"]];
+    }
+  }
+  if (code==="pek" && field==="объекты") return [["obj","objects","Объект НВОС","name"]];
+  if (code==="cadastre-spb" && field==="район") return [["obj","district","Район площадки"]];
+  if (code==="2tp-water" && field==="водоучёт")
+    return [["water","_wintake","Забор воды","volume"],["water","_wdischarge","Водоотведение","volume"]];
+  return [];
+}
+let activeReportField=null;
+function closeReportField(){
+  activeReportField=null;
+  $("report-return").hidden=true;
+  $("report-recheck").disabled=false;
+}
+function editReportField(code, field, choice){
+  const route=reportFieldRoutes(code,field,CTX)[choice];
+  if (!route || !CTX || !CTX_VERSION || !ORG || !SITE) return;
+  const [tab,key,label,column]=route;
+  showTab(tab);
+  if (tab==="obj") showObjSub("obj");
+  let target, help=label;
+  if (column){
+    const table=document.querySelector('table[data-key="'+key+'"]');
+    if (!table) return;
+    const inputs=Array.from(table.querySelectorAll('[data-path$=".'+column+'"]'));
+    target=inputs.find(el=>!el.value.trim()) || inputs[0];
+    if (target?.closest("[hidden]")){
+      target=table.parentElement.previousElementSibling?.querySelector("button");
+      help+=" · Откройте скрытую графу в настройках таблицы";
+    } else if (!target){
+      target=table.parentElement.nextElementSibling;
+      help+=" · Добавьте строку и заполните по документам";
+    } else if (inputs.length>1) help+=" · Выберите нужную строку";
+  } else {
+    target=key==="district" ? document.querySelector('#sitecard [data-x="district"]') :
+      document.querySelector('#orgform [data-path="organization.'+key+'"]');
+  }
+  if (!target) return;
+  for(let parent=target.parentElement;parent;parent=parent.parentElement)
+    if(parent.tagName==="DETAILS") parent.open=true;
+  activeReportField={code,selection:selectionId};
+  const titles={"2tp-waste":"2-ТП (отходы)","2tp-water":"2-ТП (водхоз)","pek":"ПЭК","cadastre-spb":"Кадастр СПб"};
+  $("report-field").textContent=titles[code]+" · "+help;
+  $("report-return").hidden=false;
+  target.setAttribute("data-report-focus","");
+  target.addEventListener("blur",()=>target.removeAttribute("data-report-focus"),{once:true});
+  target.focus({preventScroll:true});
+  target.scrollIntoView({block:"center",inline:"center"});
+}
+async function returnToReport(check){
+  const back=activeReportField;
+  if (!back || back.selection!==selectionId || !CTX) return;
+  if (check){
+    if (wwUnsaved() || $("pp-set-body")?.dataset?.edited){
+      notify("Сначала сохраните отдельные изменения в декларации или в настройках паспортов.", "warn", 7000);
+      return;
+    }
+    $("report-recheck").disabled=true;
+    try{
+      if (DIRTY && !(await saveCtx())) return;
+    }finally{
+      if (back===activeReportField) $("report-recheck").disabled=false;
+    }
+    if (back!==activeReportField || back.selection!==selectionId || DIRTY) return;
+  }
+  closeReportField();
+  gotoFormCard("report",back.code);
+  const card=$("iss-"+back.code)?.closest(".form-card");
+  const button=card?.querySelector("button");
+  button?.focus({preventScroll:true});
+  // Мгновенный возврат сохраняет привязку к карточке при загрузке «Чего не хватает».
+  button?.scrollIntoView({behavior:"instant",block:"center"});
+  if (check) await doValidate(back.code);
+  else if (unsavedEdits()) notify("Введённые данные остались в форме. Сохраните изменения перед проверкой.", "warn", 6000, back.code);
+  if (button && document.activeElement===button) button.scrollIntoView({behavior:"instant",block:"center"});
+}
+function reportFieldButtons(code, issue){
+  const routes=reportFieldRoutes(code,issue.field,CTX);
+  return routes.map((route,i)=>' <button type="button" class="b sec sm" data-report-fix="'+i+
+    '" data-report-code="'+esc(code)+'" data-report-field="'+esc(issue.field)+
+    '" onclick="editReportField(this.dataset.reportCode,this.dataset.reportField,+this.dataset.reportFix)">'+
+    esc(route[2])+' →</button>').join("");
+}
 function renderIssues(code, issues){
   const box = $("iss-"+code);
   if (!box) return;
   const isRate = i => /ставк/i.test(String(i.field||"")) || /ставк[аи] платы|ставок платы/i.test(String(i.message||""));
   box.innerHTML = (issues||[]).map(i =>
     `<div class="issue ${esc(i.level)}">${i.level==="error"?"✖":"⚠"} [${esc(i.field)}] ${esc(i.message)}`+
-    (isRate(i) ? ` <button class="b sec sm" onclick="ratesUpdate(this)" title="rates_check → rates_apply">Обновить ставки из интернета</button>` : "")+`</div>`
+    reportFieldButtons(code,i)+(isRate(i) ? ` <button class="b sec sm" onclick="ratesUpdate(this)" title="rates_check → rates_apply">Обновить ставки из интернета</button>` : "")+`</div>`
   ).join("") || '<div class="issue" style="color:var(--acc)">✓ замечаний нет</div>';
 }
 // ── ставки платы за НВОС: проверить в интернете (rates_check) и применить
@@ -10356,12 +10496,15 @@ function renderRatesCard(st){
   info.textContent = `Ставки платы: наш акт ${our}, проверка в интернете при запуске: ${check}`;
 }
 async function doValidate(code){
+  const requestId=selectionId;
   needSite();
   try{ const j = await post("validate", {org:ORG, site:SITE, form:code});
+       if (requestId!==selectionId) return;
        renderIssues(code, j.issues);
        const n = (j.issues||[]).filter(i => i.level === "error").length;
-       notify(n ? `${code}: ошибок ${n} — см. карточку формы` : `${code}: проверка пройдена`, n ? "warn" : "ok", 4000);
+       notify(n ? `${code}: ошибок ${n} — см. карточку формы` : `${code}: проверка пройдена`, n ? "warn" : "ok", 4000, code);
   }catch(e){
+    if (requestId!==selectionId) return;
     // ошибка проверки — в карточке формы, а не alert
     renderIssues(code, [{level:"error", field:"проверка", message: errText(e)}]);
     notify("Проверка не выполнена: " + errText(e), "err");
@@ -10510,9 +10653,11 @@ async function doSubmit(code, btn){
   spin("sp-gen",0);
 }
 async function validateAll(){
+  const requestId=selectionId;
   needSite(); spin("sp-gen",1);
   try{
     const j = await post("validate_all", {org:ORG, site:SITE}, 0);
+    if (requestId!==selectionId){ spin("sp-gen",0); return; }
     for (const [code, issues] of Object.entries(j.results)) renderIssues(code, issues);
     // замечания рисуются внутри модулей, а открыт всегда один — без сводки
     // пользователь не видит, что в остальных вкладках что-то найдено
@@ -10553,6 +10698,7 @@ async function doGenerate(code, btn){
   try{
     const j = await post("generate", {org:ORG, site:SITE, form:code,
       pdf:$("genpdf").checked, force:$("genforce").checked,...(typeof pickSchemas==="function" ? await pickSchemas(code) : {})}, 0);
+    if (requestId!==null && requestId!==selectionId) return;
     renderIssues(code, j.issues);
     let t = j.review ? j.review.message+"\n" : "";
     if (j.draft) t += "ЧЕРНОВИК · "+j.draft+"\n";
@@ -10575,15 +10721,17 @@ async function doGenerate(code, btn){
     showResult(btn, {kind:j.review && j.review.state!=="generated"?"warn":"ok",
       text:t || "Готово", path:main, dir: main ? parentDir(main) : ""});
   }catch(e){
+    if (requestId!==null && requestId!==selectionId) return;
     if (e.data?.conflict) versionNotice("Отчёт не сформирован", requestId);
     // показать присланные вместе с ошибкой замечания валидации
     if (e.data && e.data.issues) renderIssues(code, e.data.issues);
     show("out-gen", "Ошибка: " + errText(e));
     showResult(btn, {kind:"err", text:"Не сформировано: " + errText(e) +
       (e.data && e.data.issues ? "\n(замечания валидации — выше в карточке; «принудительно» — выпустить с ошибками)" : "")});
+  }finally{
+    if (btn) btn.disabled = false;
+    spin("sp-gen",0);
   }
-  if (btn) btn.disabled = false;
-  spin("sp-gen",0);
 }
 
 // ── календарь (таблица со статусами) ──

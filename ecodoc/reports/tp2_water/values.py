@@ -120,6 +120,75 @@ def mass(item):
     return value, warning, formula + " → " + fmt(value) + " " + want
 
 
+def _annual(water):
+    """Только годовые показатели 2-ТП. Сведения ООС остаются у площадки."""
+    attrs = ("intake", "discharge", "used_own", "recycled_volume", "reused")
+    facts = {k: water[k] for k in attrs if water.get(k) not in (None, "", [])}
+
+    if number(water.get("recycled")) is not None:
+        facts.setdefault("recycled_volume", water["recycled"])
+    return facts
+
+
+def _comparable(value):
+    """Окно передаёт числа текстом и добавляет пустые поля таблиц."""
+    if isinstance(value, dict):
+        return {k: _comparable(v) for k, v in value.items() if v not in (None, "")}
+    if isinstance(value, list):
+        return [_comparable(item) for item in value]
+    n = number(value)
+    return n if n is not None else value
+
+
+def switch_year(prev, ctx):
+    """Переключить годовые строки без копирования чисел в другой период.
+
+    Активный год хранится по-прежнему в extra.water, остальные — отдельно.
+    Архив принимает только сервер. При конфликте ничего не записываем.
+    """
+    if prev is None:
+        return ""
+    old, new = prev.period.year, ctx.period.year
+    key = "water_other_years"
+    archive = deepcopy(prev.extra.get(key) or {})
+    ctx.extra.pop(key, None)
+    if archive:
+        ctx.extra[key] = archive
+    if old == new:
+        return ""
+    if not old and str(new) not in archive:
+        return ""
+    before, after = prev.extra.get("water") or {}, ctx.extra.get("water") or {}
+    if not isinstance(before, dict) or not isinstance(after, dict) or not isinstance(archive, dict):
+        return "Проверьте данные на вкладке «Сбросы» перед сменой года."
+    source, pending = _annual(before), _annual(after)
+    if not new and (archive or source):
+        return "Укажите отчётный год, чтобы сохранить данные водоучёта."
+    if not source and str(new) not in archive:
+        return ""
+    if not old and source:
+        return "В карточке есть водоучёт без года и архив этого периода. Сверьте данные перед сменой года."
+    if _comparable(source) != _comparable(pending):
+        return (f"Изменились и год, и водоучёт. Сначала сохраните правки за {old} год, "
+                "затем отдельно смените отчётный год.")
+    if source:
+        archive[str(old)] = source
+    for attr in pending:
+        after.pop(attr, None)
+    if number(after.get("recycled")) is not None:
+        after.pop("recycled")
+    after.update(archive.pop(str(new), {}))
+    if after:
+        ctx.extra["water"] = after
+    else:
+        ctx.extra.pop("water", None)
+    if archive:
+        ctx.extra[key] = archive
+    else:
+        ctx.extra.pop(key, None)
+    return ""
+
+
 def prepare(water, year):
     """Одна проекция в точности печатной формы для XML, XLSX и окна сверки."""
     prepared = deepcopy(water)
@@ -157,6 +226,8 @@ def prepare(water, year):
                              if missing else "Проверьте количество месяцев, требуется 12")
             else:
                 total = sum(months)
+                if any(number(raw_month) and not month for raw_month, month in zip(ms, months)):
+                    notes.append("Положительный объём за месяц округлён до нуля. Сверьте исходник")
                 if annual is not None and total != annual:
                     notes.append(f"Сумма за 12 месяцев не сходится с годом на {fmt(abs(total-annual))} тыс. м³")
             add("месяцы", title, f"За год {raw if raw not in (None, '') else '—'} тыс. м³",

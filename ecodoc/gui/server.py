@@ -444,6 +444,10 @@ def _context_save(body):
         else:
             ctx.extra.pop(protected, None)
     kept_water = _keep_water_from_disk(prev, ctx, body.get("water_drop"))
+    from ecodoc.reports.tp2_water.values import switch_year
+    water_error = switch_year(prev, ctx)
+    if water_error:
+        return {"error": water_error}
 
     before = len(ctx.waste_acts)
     ctx.waste_acts = [a for a in ctx.waste_acts

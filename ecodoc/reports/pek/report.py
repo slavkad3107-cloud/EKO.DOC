@@ -2597,7 +2597,10 @@ def _ambiguous_operations(ctx) -> list[str]:
     назначения («размещение/утилизация»): transfer_kind берёт первое по
     своему порядку, а эколог должен уточнить акт (план § 1.5)."""
     e = ctx.extra if isinstance(ctx.extra, dict) else {}
-    ops = [str(a.operation or "") for a in ctx.waste_acts] + \
+    from ecodoc.core.waste_agg import act_period
+    year = ctx.period.year
+    ops = [str(a.operation or "") for a in ctx.waste_acts
+           if not year or act_period(a)[0] in (0, year)] + \
           [str(r.get("operation") or "") for r in (e.get("waste_receivers") or [])
            if isinstance(r, dict)]
     out: list[str] = []

@@ -199,6 +199,9 @@ def _validated(rows, decisions, require_document, *, evidence, lab_doc, reading=
                 proof = _document_page(evidence, choice["attachment"], lab_doc)
                 if proof:
                     line["attachment"] = proof
+                    if reading:
+                        from .document_identity import verify
+                        line["verification"] = verify(evidence, proof, text, line["name"], line["percent"])
                 elif reading:
                     line["lost"] = True
                 else:
@@ -265,18 +268,22 @@ def inspect(ctx, code, lab):
                                  evidence=Evidence(site), lab_doc=leaf["doc"], reading=True)
     lost = any(r.get("lost") for r in choices)
     unlinked = any(r["kind"] == "document" and not r.get("attachment") for r in choices)
-    partial = unlinked or any(r["kind"] == "footnote" for r in choices)
+    mismatch = any(r.get("verification", {}).get("status", "matched") != "matched" for r in choices)
+    partial = unlinked or mismatch or any(r["kind"] == "footnote" for r in choices)
     pages = source_pages(ctx, lab) if leaf else []
     for row in choices:
         if proof := row.get("attachment"):
             pages.append({**proof, "label": proof["file"], "components": [row["name"]]})
+            heading = row.get("verification", {}).get("page")
+            if heading and heading != proof["page"]:
+                pages.append({**proof, "page": heading, "label": "Реквизиты", "components": [row["name"]]})
     return dict(fkko=code, source=src, leaf=leaf, signature=key, number=proto["number"],
                 date=proto["date"], require_document=bool(lab.get("source_review")),
                 message=lab.get("source_review") or (
                     "Методики распознаны не для всех строк. Сравните с таблицей измерений протокола. "
                     "Одна общая методика может относиться только к первому компоненту."), block=block,
                 confirmed=bool(choices) and not partial, partial=partial, stale=lost or bool(saved and not choices), rows=choices or _suggestions(lab, rows),
-                needs_attachment=unlinked, source_pages=pages)
+                needs_attachment=unlinked or mismatch, mismatch=mismatch, source_pages=pages)
 
 
 def decide(ctx, changes):
@@ -348,6 +355,8 @@ def describe(line, review):
     if line["kind"] == "footnote":
         return f'Сноска на листе {review["leaf"]["page"]} расчёта. Нужен первичный документ'
     if line["kind"] == "document":
+        if (line.get("verification") or {}).get("status") != "matched":
+            return "Требуется сверка с первичным документом заказчика"
         if proof := line.get("attachment"):
             return f'{line["detail"]}, лист {proof["page"]}'
         return "Требуется сверка с первичным документом заказчика"

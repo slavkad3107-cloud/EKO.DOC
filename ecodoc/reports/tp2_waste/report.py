@@ -676,8 +676,17 @@ class TP2Waste(Report):
         либо с разными классами опасности (merge_same_code); по отходу расход
         больше прихода — отрицательный
         расчётный баланс гр.29 по коду (Х-307)."""
-        return (self._signer_draft_reasons() + self._same_code_draft_reasons()
-                + self._balance_draft_reasons())
+        from ecodoc.core.validators import ogrn_valid
+        reasons = (self._signer_draft_reasons() + self._same_code_draft_reasons()
+                   + self._balance_draft_reasons())
+        org = self.ctx.organization
+        number = str(org.ogrn or "").strip()
+        digits = 15 if org.is_individual else 13
+        if number and (not number.isascii() or len(number) != digits
+                       or not number.strip("0") or not ogrn_valid(number)):
+            kind = "ОГРНИП" if org.is_individual else "ОГРН"
+            reasons.append(f"{kind} не проходит проверку. Сверьте номер в выписке")
+        return reasons
 
     def _out_path(self, out_path: Path) -> Path:
         """Путь файла (xlsx и xml): при draft_reasons — с префиксом ЧЕРНОВИК_
