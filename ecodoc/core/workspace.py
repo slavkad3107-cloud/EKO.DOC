@@ -1506,6 +1506,17 @@ def _write_context(org: str, site: str, ctx: ReportContext) -> Path:
                 raise ContextConflict("Данные площадки изменились. Перечитайте карточку и сверьте правки.")
         if getattr(ctx, "_org_on_disk", None) is not None and not (path.parent.parent / "org.json").is_file():
             raise InvalidOrganization("Общая карточка организации недоступна. Сохранение отменено.")
+
+
+    prepared = ctx
+    if version and raw and (b'"water' in raw or "water" in ctx.extra):
+        from ecodoc.reports.tp2_water.values import switch_year
+        previous = serialize.from_dict(json.loads(raw.decode("utf-8-sig")))
+        prepared = copy.copy(ctx)
+        prepared.extra = dict(ctx.extra)
+        message = switch_year(previous, prepared)
+        if message:
+            raise ValueError(message)
     current = read_org(org) if (org_dir(org) / "org.json").exists() else None
     original = getattr(ctx, "_loaded_org", None)
     if original is not None and current is not None:
@@ -1516,7 +1527,8 @@ def _write_context(org: str, site: str, ctx: ReportContext) -> Path:
             raise ValueError("Реквизиты организации изменились во время работы. "
                              "Перечитайте карточку и сверьте изменения.")
 
-    _daily_backup(org, site, ctx)
+
+    _daily_backup(org, site, prepared)
 
 
 
@@ -1526,10 +1538,11 @@ def _write_context(org: str, site: str, ctx: ReportContext) -> Path:
         prior = org_path.read_bytes()
         save_org(org, ctx.organization)
     try:
-        stored = ctx
+        prepared.organization = ctx.organization
+        stored = prepared
         if ctx.extra.get("protocol_dates"):
             from ecodoc.development.protocol_dates import stored_context
-            stored = stored_context(ctx)
+            stored = stored_context(prepared)
         out = serialize.to_json(stored, site_dir(org, site) / "context.json")
     except Exception as error:
         if prior is not None:
@@ -1542,6 +1555,12 @@ def _write_context(org: str, site: str, ctx: ReportContext) -> Path:
                 raise OSError("Не удалось сохранить площадку и вернуть прежние реквизиты. "
                               f"Проверьте общую карточку и копии. {rollback}") from error
         raise
+    if prepared is not ctx:
+        for key in ("water", "water_other_years", "water_history", "_warnings"):
+            if key in prepared.extra:
+                ctx.extra[key] = prepared.extra[key]
+            else:
+                ctx.extra.pop(key, None)
     ctx._loaded_org = copy.deepcopy(ctx.organization)
     ctx._org_on_disk = copy.deepcopy(ctx.organization) if org_path.is_file() else None
     ctx._loaded_site_dir = site_dir(org, site)

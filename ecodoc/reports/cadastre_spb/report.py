@@ -184,7 +184,7 @@ class CadastreSPB(Report):
         ob = next(iter(_site.objects(self.ctx)), None)
         xlsx.widths(ws, {"A": 2, "B": 6, "C": 48, "D": 55})
         xlsx.cell(ws, "D1", "Форма 1", border=False, bold=True, align="right")
-        xlsx.cell(ws, "C3", "Сведения об индивидуальном предпринимателе/юридическом лице",
+        xlsx.merge(ws, "C3:D3", "Сведения об индивидуальном предпринимателе/юридическом лице",
                   border=False, bold=True, align="left")
         xlsx.cell(ws, "B5", "1", bold=True)
         xlsx.merge(ws, "C5:D5",
@@ -248,7 +248,7 @@ class CadastreSPB(Report):
         xlsx.widths(ws, {"A": 2, "B": 6, "C": 34, "D": 9, "E": 9, "F": 34, "G": 15,
                          "H": 9, "I": 20})
         xlsx.cell(ws, "I1", "Форма 2", border=False, bold=True, align="right")
-        xlsx.cell(ws, "B3", "Сведения о местах накопления отходов",
+        xlsx.merge(ws, "B3:I3", "Сведения о местах накопления отходов",
                   border=False, bold=True, align="left")
         xlsx.merge(ws, "B5:B6", "№ п/п", bold=True, fill=True)
         xlsx.merge(ws, "C5:C6", "Краткое описание места накопления отходов", bold=True, fill=True)
@@ -306,7 +306,7 @@ class CadastreSPB(Report):
     def _form3(self, wb):
         ws = wb.create_sheet("Форма 3")
         xlsx.cell(ws, "V5", "Форма 3", border=False, bold=True, align="right")
-        xlsx.cell(ws, "A7", "Сведения о движении отходов", border=False, bold=True, align="left")
+        xlsx.merge(ws, "A7:V7", "Сведения о движении отходов", border=False, bold=True, align="left")
 
         xlsx.merge(ws, "A9:A11", "№ п/п", bold=True, fill=True)
         xlsx.merge(ws, "B9:B11", "Наименование отхода по федеральному классификационному "
@@ -390,7 +390,7 @@ class CadastreSPB(Report):
         ws = wb.create_sheet("Форма 4")
         last = get_column_letter(27)
         xlsx.cell(ws, f"{last}1", "Форма 4", border=False, bold=True, align="right")
-        xlsx.cell(ws, "A3", "Сведения об объекте обработки, утилизации, обезвреживания отходов",
+        xlsx.merge(ws, "A3:AA3", "Сведения об объекте обработки, утилизации, обезвреживания отходов",
                   border=False, bold=True, align="left")
 
 
@@ -486,36 +486,36 @@ class CadastreSPB(Report):
         for i, line in enumerate(["Председателю Комитета", "по природопользованию, охране",
                                   "окружающей среды и обеспечению",
                                   "экологической безопасности"]):
-            xlsx.cell(ws, f"F{2+i}", line, border=False, align="left")
+            xlsx.merge(ws, f"F{2+i}:I{2+i}", line, border=False, align="left")
         xlsx.merge(ws, "A13:I13",
                    "Уведомление о представлении сведений в региональный кадастр отходов "
                    "производства и потребления в Санкт-Петербурге", border=False, bold=True)
         xlsx.merge(ws, "A15:I15",
                    f"     Направляю в Ваш адрес сведения в региональный кадастр отходов "
                    f"в Санкт-Петербурге за отчетный период {year} год.", border=False, align="left")
-        xlsx.cell(ws, "A16", "     Уникальный идентификационный номер: ",
+        xlsx.merge(ws, "A16:I16", "     Уникальный идентификационный номер: ",
                   border=False, align="left")
 
         xlsx.merge(ws, "A18:I18", "УИН, либо штрих код2", border=False, italic=True,
                    size=9, align="left")
-        xlsx.cell(ws, "A21", "     Достоверность представленных сведений подтверждаю.",
+        xlsx.merge(ws, "A21:I21", "     Достоверность представленных сведений подтверждаю.",
                   border=False, align="left")
         xlsx.merge(ws, "A23:I23",
                    "     Приложение: Сведения в региональный кадастр отходов "
                    "в Санкт-Петербурге на ______ л. в 1 экз.", border=False, align="left")
         xlsx.merge(ws, "A27:B27", "Руководитель", border=False, align="left")
         xlsx.merge(ws, "C27:E27", o.name or o.short_name, border=False, align="center")
-        xlsx.cell(ws, "H27", o.director_name or "", border=False, align="center")
-        xlsx.cell(ws, "C28", "(наименование организации)", border=False, italic=True, size=8)
+        xlsx.merge(ws, "H27:I27", o.director_name or "", border=False, align="center")
+        xlsx.merge(ws, "C28:E28", "(наименование организации)", border=False, italic=True, size=8)
         xlsx.cell(ws, "F28", "(подпись)", border=False, italic=True, size=8)
-        xlsx.cell(ws, "H28", "(Ф.И.О.)", border=False, italic=True, size=8)
+        xlsx.merge(ws, "H28:I28", "(Ф.И.О.)", border=False, italic=True, size=8)
         xlsx.cell(ws, "B30", "М.П.", border=False)
         xlsx.cell(ws, "F30", "(дата)", border=False, italic=True, size=8)
-        xlsx.cell(ws, "B31", "(при наличии).", border=False, italic=True, size=8)
+        xlsx.merge(ws, "B31:D31", "(при наличии).", border=False, italic=True, size=8)
 
 
-        xlsx.cell(ws, "A34", "___________________", border=False, align="left")
-        xlsx.cell(ws, "A35", "2 Не заполняется", border=False, size=9, align="left")
+        xlsx.merge(ws, "A34:C34", "___________________", border=False, align="left")
+        xlsx.merge(ws, "A35:C35", "2 Не заполняется", border=False, size=9, align="left")
 
 
     def _district(self, ob) -> str:

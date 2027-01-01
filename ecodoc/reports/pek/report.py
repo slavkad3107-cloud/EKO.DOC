@@ -2679,7 +2679,11 @@ def _table(ws, r: int, title: str, headers: list, items, keys: list[str],
     текстом (номера, даты, реквизиты). Возвращает номер первой свободной
     строки."""
     ncols = _leaves(headers)
-    xlsx.merge(ws, f"A{r}:{get_column_letter(ncols)}{r}", title, bold=True,
+
+
+
+    title_end = max(ncols, 12) if ws.title.endswith("Раздел 2 (воздух)") else ncols
+    xlsx.merge(ws, f"A{r}:{get_column_letter(title_end)}{r}", title, bold=True,
                border=False)
     r = _header(ws, r + 1, headers)
     _num_row(ws, r, ncols)

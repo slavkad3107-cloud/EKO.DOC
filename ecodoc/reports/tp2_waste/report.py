@@ -1084,7 +1084,9 @@ class TP2Waste(Report):
         e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
 
 
-        xlsx.widths(ws, {"A": 7, "B": 32, "C": 15, "D": 9,
+
+
+        xlsx.widths(ws, {"A": 25, "B": 62, "C": 25, "D": 9,
                          **{get_column_letter(5 + i): 11 for i in range(12)}})
 
 
@@ -1155,3 +1157,6 @@ class TP2Waste(Report):
         xlsx.cell(ws, f"B{r+5}", "(e-mail)", border=False, italic=True, size=8)
         xlsx.cell(ws, f"C{r+5}", "(дата составления документа)", border=False,
                   italic=True, size=8)
+
+
+        ws.print_area = [f"A1:P{self._s3_row - 2}", f"A{self._s3_row}:C{r + 5}"]

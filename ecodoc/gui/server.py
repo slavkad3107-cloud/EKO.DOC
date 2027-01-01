@@ -338,6 +338,30 @@ def _plain_numbers(node, depth: int = 0) -> None:
                 _plain_numbers(v, depth + 1)
 
 
+def api_water_restore(params, body):
+    """Восстановить прежний водоучёт, не затрагивая реквизиты и другие годы."""
+    from ecodoc.core import site_lock
+    from ecodoc.reports.tp2_water.values import restore_water
+    org, site = body["org"], body["site"]
+    version = str(body.get("version") or "")
+    if not version:
+        return {"error": "Перечитайте данные площадки.", "conflict": True}
+    busy = _refuse_if_busy(org, site)
+    if busy:
+        return busy
+    with site_lock.update(org, site), site_lock.update(org, "org.json"):
+        try:
+            ctx = workspace.load_for_output(org, site, version)
+            restore_water(ctx, body.get("year"), body.get("index"))
+            workspace.save_context(org, site, ctx)
+        except workspace.ContextConflict as exc:
+            return {"error": str(exc), "conflict": True}
+        except ValueError as exc:
+            return {"error": str(exc)}
+    _ISSUES_CACHE.pop((org, site), None)
+    return {"ok": True}
+
+
 def api_context_save(params, body):
 
 
@@ -443,7 +467,12 @@ def _context_save(body):
             ctx.extra[protected] = prev.extra[protected]
         else:
             ctx.extra.pop(protected, None)
+
+
+    missing_water = "water" not in ctx.extra and not isinstance(body.get("water_drop"), list)
     kept_water = _keep_water_from_disk(prev, ctx, body.get("water_drop"))
+    if missing_water and prev is not None and "water" in prev.extra:
+        ctx.extra["water"] = prev.extra["water"]
     from ecodoc.reports.tp2_water.values import switch_year
     water_error = switch_year(prev, ctx)
     if water_error:
@@ -7549,6 +7578,7 @@ POST_ROUTES = {"intake_forget": api_intake_forget,
                "org_del": api_org_del,
                "site_backups": api_site_backups, "site_restore": api_site_restore,
                "context_save": api_context_save, "intake": api_intake,
+               "water_restore": api_water_restore,
                "intake_upload": api_intake_upload, "intake_run": api_intake_run,
                "validate": api_validate, "validate_all": api_validate_all,
                "generate": api_generate,

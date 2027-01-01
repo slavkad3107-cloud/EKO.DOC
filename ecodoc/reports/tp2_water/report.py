@@ -577,21 +577,6 @@ class TP2Water(Report):
             xlsx.cell(ws, f"{col}16", i + 1, italic=True, size=9)
             xlsx.cell(ws, f"{col}17", v or "")
 
-        xlsx.merge(ws, "A19:F19",
-                   "Должностное лицо, ответственное за предоставление "
-                   "первичных статистических данных:", border=False, align="left")
-        xlsx.merge(ws, "A21:F21",
-                   f"{o.official_title}  ______________  {o.director_name}",
-                   border=False, align="left")
-        xlsx.merge(ws, "A22:F22", "(должность)            (Ф.И.О.)            "
-                   "(подпись)", border=False, italic=True, align="left")
-        xlsx.merge(ws, "A23:F23",
-                   f"{o.phone}    E-mail {o.email}    "
-                   "«___» __________ 20___ год", border=False, align="left")
-        xlsx.merge(ws, "A24:F24", "(номер контактного телефона)            "
-                   "(дата составления документа)", border=False, italic=True,
-                   align="left")
-
 
         xlsx.merge(ws, "A26:F26", "Бланк №  1        Всего бланков  1        "
                    "Годовая", border=False, align="left")
@@ -609,6 +594,33 @@ class TP2Water(Report):
                   ((19, 30), "")]
     PREPRINTED_ROWS = 5
 
+    def _signature(self, ws, row):
+        """Стр. 4 формы № 445. Каждое поле над собственной подписью."""
+        from ecodoc.core.org_guard import head_title_for
+        o = self.ctx.organization
+        xlsx.merge(ws, f"A{row}:F{row}",
+                   "Должностное лицо, ответственное за предоставление первичных "
+                   "статистических данных (лицо, уполномоченное предоставлять "
+                   "первичные статистические данные от имени юридического лица "
+                   "или от имени физического лица, занимающегося предпринимательской "
+                   "деятельностью без образования юридического лица)",
+                   border=False, size=9, align="left")
+
+
+        for left, right, value, label, contact, caption in (
+            ("G", "I", head_title_for(self.ctx), "(должность)", o.phone or "",
+             "(номер контактного телефона)"),
+            ("J", "M", o.head_fio, "(Ф.И.О.)", "E-mail: " + (o.email or ""), ""),
+            ("N", "Q", "", "(подпись)", "«____» __________ 20___ год",
+             "(дата составления документа)"),
+        ):
+            for offset, text in enumerate((value, label, contact, caption), 1):
+                line = row + offset
+                xlsx.merge(ws, f"{left}{line}:{right}{line}",
+                           (text or "____________________") if offset == 1 else text,
+                           border=False, size=9 if offset % 2 == 0 else 11)
+        xlsx.heights(ws, {row + 1: 27, row + 3: 24})
+
     def _blank_sheet(self, wb, name, title, mark, cols, blocks, first_row_no,
                      rows, tail_lines=()):
         """Лист «как на печати»: блоки граф бланка один под другим, в каждом —
@@ -625,7 +637,11 @@ class TP2Water(Report):
         xlsx.merge(ws, "B1:L1", title, bold=True, border=False, align="left")
         r = 3
         width = 0
+
+        continuation = None
         for (a, b), okei in blocks:
+            if mark == "Т2" and a == 31:
+                continuation = r + 1
             nums = [n for n in range(a, b + 1) if n in by_num]
             if not nums:
                 continue
@@ -656,6 +672,10 @@ class TP2Water(Report):
             xlsx.merge(ws, f"A{r}:P{r}", line, border=False, italic=True,
                        align="left")
             r += 1
+        if continuation:
+            self._signature(ws, r + 1)
+            r += 6
+            ws.print_area = [f"A1:M{continuation - 2}", f"A{continuation}:Q{r + 1}"]
         xlsx.merge(ws, f"A{r + 1}:H{r + 1}", "Бланк №  1        Всего бланков  1",
                    border=False, align="right")
         xlsx.widths(ws, {"A": 9, **{get_column_letter(2 + i): 11

@@ -8266,6 +8266,42 @@ function waterSubstanceEditor(row,i){
   });
   return h+'<button class="b sm" onclick="appendWaterSubstance('+i+')">Добавить вещество</button>';
 }
+function waterHistoryHtml(){
+  const records = CTX.extra?.water_history, year = CTX.period?.year;
+  if (!year || !Array.isArray(records)) return "";
+  const rows = records.map((entry,index) => {
+    if (!entry || entry.year !== year || !entry.previous) return "";
+    const w=entry.previous;
+    const when = String(entry.when || "").replace("T"," ").slice(0,19);
+    const volumes = rows => Array.isArray(rows) && rows.length
+      ? rows.map(row=>esc(row?.volume ?? "—")).join(", ") : "нет строк";
+    let label = "забор " + volumes(w.intake) + " · сброс " + volumes(w.discharge);
+    for (const [k,v] of [["recycled_volume","оборот"],["used_own","свои нужды"],["reused","повторно"]])
+      if (w[k]!=null) label += " · " + v + " " + esc(w[k]);
+    return '<li><b>' + esc(when) + '</b> · ' + label +
+      ' <button type="button" class="b sm" onclick="restoreWaterYear('+index+',this)">Вернуть</button></li>';
+  }).join("");
+  return rows ? '<details><summary>Предыдущие значения за ' + esc(year) + ' год</summary>'+
+    '<p class="hint">Объёмы в тыс. м³. Хранятся последние 20 изменений по площадке. Возврат заменит все строки водоучёта выбранного года, включая месяцы и вещества.</p><ol>' +
+    rows + '</ol></details>' : "";
+}
+async function restoreWaterYear(index, btn){
+  if (unsavedEdits()){ alert("Сначала сохраните введённые правки. Возврат не выполнен."); return; }
+  const id=selectionId, year=CTX.period.year;
+  if (!confirm("Вернуть водоучёт за " + year + " год по площадке «" + SITE + "»? Остальные годы не изменятся.")) return;
+  const op = needSite("intake");
+  if (!op) return;
+  btn.disabled = true;
+  try{
+    const reply = await post("water_restore", {org:ORG,site:SITE,year,index,version:CTX_VERSION},0);
+    if (id !== selectionId) return;
+    if (!reply.ok) throw new Error(reply.error || "Данные не восстановлены. Перечитайте площадку.");
+    await loadCtx(true);
+    if (id === selectionId) notify("Водоучёт за " + year + " год восстановлен.", "ok");
+  }catch(e){
+    if (id === selectionId) notify(errText(e), "err", 8000);
+  }finally{ btn.disabled = false; op.release(); }
+}
 function renderWaterTab(){
   if (!$("waterform") || !CTX) return;
   let h = "";
@@ -8297,6 +8333,7 @@ function renderWaterTab(){
   h += '<div class="hint">Водоучёт за ' + esc((typeof workYear === "string" && workYear) || CTX.period?.year || "выбранный") +
     ' год. Чтобы сменить период, сначала сохраните правки. Затем измените год в «Отчётности» и сохраните ещё раз. '+
     'При возврате к этому году его объёмы восстановятся.</div>';
+  if (CTX.extra?.water_history) h += waterHistoryHtml();
   h += tableSection("Забор воды, тыс. м³/год", "_wintake", CTX._wintake||[],
     [["name","Источник"],["type","Тип"],["volume","Объём, тыс. м³",,"num"]]);
   h += tableSection("Водоотведение, тыс. м³/год", "_wdischarge", CTX._wdischarge||[], DISCHARGE_COLS);

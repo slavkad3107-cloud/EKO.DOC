@@ -120,10 +120,46 @@ def mass(item):
     return value, warning, formula + " → " + fmt(value) + " " + want
 
 
+_ANNUAL = ("intake", "discharge", "used_own", "recycled_volume", "reused")
+
+
+def _valid_snapshot(data):
+    return (isinstance(data, dict) and set(data).issubset(_ANNUAL)
+            and all(isinstance(data.get(key, []), list)
+                    and all(isinstance(row, dict) for row in data.get(key, []))
+                    for key in ("intake", "discharge")))
+
+
+def restore_water(ctx, year, index):
+    """Только годовые показатели из сохранённой копии этой площадки."""
+    records = ctx.extra.get("water_history")
+    if (not year or str(ctx.period.year) != str(year)
+            or not isinstance(records, list) or type(index) is not int
+            or not 0 <= index < len(records)):
+        raise ValueError("Перечитайте данные и выберите сохранённую запись нужного года.")
+    record = records[index]
+    if (not isinstance(record, dict) or record.get("year") != ctx.period.year
+            or not _valid_snapshot(record.get("previous"))):
+        raise ValueError("Запись не относится к выбранному году или повреждена.")
+    _replace_annual(ctx, record["previous"])
+
+
+def _replace_annual(ctx, facts):
+    water = dict(ctx.extra.get("water") or {})
+    for k in _ANNUAL:
+        water.pop(k, None)
+    if number(water.get("recycled")) is not None:
+        water.pop("recycled")
+    water.update(deepcopy(facts))
+    if water:
+        ctx.extra["water"] = water
+    else:
+        ctx.extra.pop("water", None)
+
+
 def _annual(water):
     """Только годовые показатели 2-ТП. Сведения ООС остаются у площадки."""
-    attrs = ("intake", "discharge", "used_own", "recycled_volume", "reused")
-    facts = {k: water[k] for k in attrs if water.get(k) not in (None, "", [])}
+    facts = {k: water[k] for k in _ANNUAL if water.get(k) not in (None, "", [])}
 
     if number(water.get("recycled")) is not None:
         facts.setdefault("recycled_volume", water["recycled"])
@@ -150,18 +186,32 @@ def switch_year(prev, ctx):
         return ""
     old, new = prev.period.year, ctx.period.year
     key = "water_other_years"
-    archive = deepcopy(prev.extra.get(key) or {})
-    ctx.extra.pop(key, None)
-    if archive:
-        ctx.extra[key] = archive
-    if old == new:
-        return ""
-    if not old and str(new) not in archive:
-        return ""
+    archive = deepcopy(prev.extra.get(key, {}))
+    history = prev.extra.get("water_history", [])
+    if not isinstance(history, list):
+        return "Повреждена история водоучёта. Проверьте копию площадки."
+    for field in (key, "water_history"):
+        ctx.extra.pop(field, None)
+        if field in prev.extra:
+            ctx.extra[field] = prev.extra[field]
     before, after = prev.extra.get("water") or {}, ctx.extra.get("water") or {}
-    if not isinstance(before, dict) or not isinstance(after, dict) or not isinstance(archive, dict):
-        return "Проверьте данные на вкладке «Сбросы» перед сменой года."
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return "Проверьте данные на вкладке «Сбросы» перед сохранением."
     source, pending = _annual(before), _annual(after)
+    if old == new:
+        if old and (source or history) and _comparable(source) != _comparable(pending):
+            from datetime import datetime
+
+            when = datetime.now().astimezone().isoformat(timespec="seconds")
+            ctx.extra["water_history"] = [dict(year=old, when=when, previous=source)] + history[:19]
+        return ""
+    if (not isinstance(archive, dict) or str(old) in archive
+            or (str(new) in archive and not _valid_snapshot(archive[str(new)]))):
+        return "В архиве водоучёта есть спорная запись. Сверьте данные с копией площадки."
+    if not old and str(new) not in archive:
+        if source and _comparable(source) != _comparable(pending):
+            return "Водоучёт без года. Сначала укажите год исходных данных без изменения объёмов."
+        return ""
     if not new and (archive or source):
         return "Укажите отчётный год, чтобы сохранить данные водоучёта."
     if not source and str(new) not in archive:
@@ -173,15 +223,7 @@ def switch_year(prev, ctx):
                 "затем отдельно смените отчётный год.")
     if source:
         archive[str(old)] = source
-    for attr in pending:
-        after.pop(attr, None)
-    if number(after.get("recycled")) is not None:
-        after.pop("recycled")
-    after.update(archive.pop(str(new), {}))
-    if after:
-        ctx.extra["water"] = after
-    else:
-        ctx.extra.pop("water", None)
+    _replace_annual(ctx, archive.pop(str(new), {}))
     if archive:
         ctx.extra[key] = archive
     else:

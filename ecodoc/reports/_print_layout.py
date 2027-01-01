@@ -96,6 +96,8 @@ def _sheet(ws, code: str) -> None:
         row = {
             ("2tp-waste", "стр.2"): 5, ("2tp-water", "Раздел 1"): 4,
             ("2tp-water", "Раздел 2"): 4,
+            ("cadastre-spb", "Форма 2"): 7, ("cadastre-spb", "Форма 3"): 12,
+            ("cadastre-spb", "Форма 4"): 9,
             ("declaration-nvos", "стр.2"): 3, ("waste-movement", "Приложение 1"): 5,
             ("waste-report-iii", "Движение отходов"): 4,
             ("waste-report-iii", "Получатели"): 4,
@@ -112,6 +114,15 @@ def _sheet(ws, code: str) -> None:
     landscape = ws.page_setup.orientation == "landscape"
     max_height = max(825 if landscape else 1055, total_width * (4.8 if landscape else 8))
     ws.page_setup.fitToHeight = 1 if height <= max_height and ws.max_row <= 55 else 0
+
+
+
+    if code == "2tp-waste" and title == "стр.3" and ws.max_row <= 55:
+        ws.page_setup.fitToHeight = 1
+
+
+    if code == "2tp-water" and title == "Раздел 2 (бланк)" and ws.max_row <= 66:
+        ws.page_setup.fitToHeight = 1
     ws.page_margins.left = ws.page_margins.right = 0.35
     ws.page_margins.top = ws.page_margins.bottom = 0.55
     ws.page_margins.header = ws.page_margins.footer = 0.25

@@ -173,7 +173,7 @@ def _document_page(ev, attachment, lab_doc):
     return dict(doc=doc, page=page, file=path.name)
 
 
-def _validated(rows, decisions, require_document, *, evidence, lab_doc, reading=False):
+def _validated(rows, decisions, require_document, *, evidence, lab_doc, reading=False, ctx=None):
     if not rows or not isinstance(decisions, list) or len(rows) != len(decisions):
         return []
     result = []
@@ -201,7 +201,7 @@ def _validated(rows, decisions, require_document, *, evidence, lab_doc, reading=
                     line["attachment"] = proof
                     if reading:
                         from .document_identity import verify
-                        line["verification"] = verify(evidence, proof, text, line["name"], line["percent"])
+                        line["verification"] = verify(evidence, proof, text, line["name"], line["percent"], ctx=ctx)
                 elif reading:
                     line["lost"] = True
                 else:
@@ -265,7 +265,7 @@ def inspect(ctx, code, lab):
         content = [key, src, saved.get("rows")]
         if saved.get("source") == src and saved.get("check") == _signature(content):
             choices = _validated(rows, saved.get("rows"), lab.get("source_review"),
-                                 evidence=Evidence(site), lab_doc=leaf["doc"], reading=True)
+                                 evidence=Evidence(site), lab_doc=leaf["doc"], reading=True, ctx=ctx)
     lost = any(r.get("lost") for r in choices)
     unlinked = any(r["kind"] == "document" and not r.get("attachment") for r in choices)
     mismatch = any(r.get("verification", {}).get("status", "matched") != "matched" for r in choices)
