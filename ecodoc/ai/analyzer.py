@@ -8003,8 +8003,13 @@ def _merge_passports(ctx: ReportContext, data: dict, src: str,
                 "источник — не паспорт/протокол/ООС/ПНООЛР (состав отсюда не берём)", src))
         return
     from ecodoc.parsers import protocol_tables as PT
+    from ecodoc.core.waste_exclude import excluded_codes
+    excluded = excluded_codes(ctx)
     for p in data.get("waste_passports") or []:
         fkko = norm_fkko(str(p.get("fkko") or ""))
+        if fkko in excluded:
+            rep.rejected.append(Rejected("паспорт отхода", fkko, "отход исключён пользователем", src))
+            continue
         name = str(p.get("name") or "").strip()
         if not fkko and not name:
             continue

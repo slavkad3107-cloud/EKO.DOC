@@ -141,9 +141,13 @@ def _rows_from_ctx(ctx, site_dir, rows: dict[str, _Row], kind_cache: dict):
                              else classify.classify_name(f).kind)
         return kind_cache[f]
 
+
+    from ecodoc.core.waste_exclude import excluded_codes
+    skip = excluded_codes(ctx)
+
     def row(code: str) -> _Row | None:
         code = norm_fkko(code)
-        if not code:
+        if not code or code in skip:
             return None
         return rows.setdefault(code, _Row(code))
 
@@ -238,6 +242,8 @@ def _rows_from_ctx(ctx, site_dir, rows: dict[str, _Row], kind_cache: dict):
         kind = str(lab.get("kind") or "").lower()
         target = str(lab.get("object") or "")
         tcode = norm_fkko(lab.get("fkko") or "") or norm_fkko(target)
+        if tcode in skip:
+            continue
         hits = [rows[tcode]] if tcode in rows else []
         if not hits and _norm_name(target):
             t = _norm_name(target)
@@ -534,8 +540,6 @@ def build(ctx, site_dir: str | Path | None) -> dict:
                           for rec in sources.load(site_dir)["docs"].values())
     out_rows = []
     oos_only = acts_only = 0
-    from ecodoc.core.waste_exclude import excluded_codes
-    skip = excluded_codes(ctx)
 
     pairs = cross_code_pairs(rows)
     cross_by_code: dict[str, list[str]] = {}
@@ -565,8 +569,6 @@ def build(ctx, site_dir: str | Path | None) -> dict:
             f"по актам похожий отход другого класса опасности: {_fkko.fmt(d['act'])} «{d['act_name']}» "
             f"({d['act_class']} класс против {d['oos_class']} в ООС) — уточните код ФККО")
     for code in sorted(rows):
-        if code in skip:
-            continue
         r = rows[code]
         issues = _issues(r, any_project)
         if code in cross_by_code:
@@ -587,5 +589,5 @@ def build(ctx, site_dir: str | Path | None) -> dict:
                        "with_issues": sum(1 for r in out_rows if r["issues"]),
                        "oos_only": oos_only, "acts_only": acts_only},
             "no_oos": not any_project,
-            "cross_code": [_plain(p) for p in pairs if p["act"] not in skip and p["oos"] not in skip],
-            "cross_class": [d for d in class_doubts if d["act"] not in skip and d["oos"] not in skip]}
+            "cross_code": [_plain(p) for p in pairs],
+            "cross_class": class_doubts}

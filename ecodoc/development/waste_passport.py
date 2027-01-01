@@ -818,7 +818,10 @@ def _details(ctx: ReportContext, w: WasteFlow, *, composition_record: dict | Non
         if manual or d["_protocol_conflict"]:
             state.update(confirmed=False, partial=False, block="Сначала сверьте состав и реквизиты протокола с карточкой.")
         d["_row_review"] = state
-        if not state["confirmed"] and not state["require_document"]:
+        if state.get("needs_attachment"):
+            d["_source_review"] = "Нужен проверенный лист документа заказчика для компонента."
+            d["_protocol_conflict"] = " ".join(filter(None, (d["_protocol_conflict"], d["_source_review"])))
+        elif not state["confirmed"] and not state["require_document"]:
             gaps.append(state["message"])
         elif not state["confirmed"]:
             d["_source_review"] = str(lab["source_review"])

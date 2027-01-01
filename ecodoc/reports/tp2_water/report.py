@@ -334,12 +334,16 @@ class TP2Water(Report):
         if fio_gap:
             issues.append(Issue("warning", "руководитель", fio_gap))
         w = self._water()
-        if not w.get("intake") and not w.get("discharge"):
+
+        if not any(rec.get("volume") is not None or any(v is not None for v in rec.get("months", []))
+                   for part in ("intake", "discharge") for rec in w.get(part, [])):
 
             issues.append(Issue("error", "водоучёт",
                                 "нет данных водозабора/водоотведения — заполните таблицы "
                                 "«Забор воды, тыс. м³/год» и «Водоотведение, тыс. м³/год» "
-                                "(вкладка ОБЪЕКТ → Сбросы)"))
+                                "(вкладка ОБЪЕКТ → Сбросы). Сверьте числовые объёмы с журналом "
+                                f"за {self.ctx.period.year} год. Сведения о наличии оборотной "
+                                "системы сами по себе не подтверждают расход"))
         for part in ("intake", "discharge"):
             for rec in w.get(part, []):
                 q = str(rec.get("quality", "") or "")

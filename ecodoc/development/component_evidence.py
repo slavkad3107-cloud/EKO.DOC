@@ -148,7 +148,32 @@ def _document_reference(text):
     return True
 
 
-def _validated(rows, decisions, require_document):
+def document_options(ctx):
+    """Индекс для выбора. Проверка содержимого выполняется при каждом применении."""
+    ev = Evidence(getattr(ctx, "_loaded_site_dir", None))
+    options = []
+    for doc, item in ev.docs.items():
+        name, pages = item.get("file"), item.get("pages_total")
+        if (isinstance(name, str) and name.lower().endswith(".pdf") and
+                re.fullmatch(r"[1-9][0-9]{0,3}", str(pages))):
+            options.append(dict(doc=doc, file=name, pages=int(pages)))
+    return sorted(options, key=lambda x: x["file"].casefold())
+
+
+def _document_page(ev, attachment, lab_doc):
+    if not isinstance(attachment, dict):
+        return None
+    doc, page = attachment.get("doc"), attachment.get("page")
+    if (not isinstance(doc, str) or doc == lab_doc or type(page) is not int or
+            not (1 <= page <= 9999)):
+        return None
+    path = ev.original_pdf(doc, page)
+    if not path:
+        return None
+    return dict(doc=doc, page=page, file=path.name)
+
+
+def _validated(rows, decisions, require_document, *, evidence, lab_doc, reading=False):
     if not rows or not isinstance(decisions, list) or len(rows) != len(decisions):
         return []
     result = []
@@ -160,14 +185,24 @@ def _validated(rows, decisions, require_document):
         if any(choice.get(k) != line[k] for k in ("name", "percent")):
             return []
         if kind == "footnote" and require_document:
-            result.append({**line, "kind": kind, "detail": ""})
+            result.append(dict(name=line["name"], percent=line["percent"], kind=kind, detail=""))
             continue
         if kind == "protocol" and (not re.search(r"\d", text) or re.search(
                 r"заказчик|сноск|не\s+указан|неизвест|нет\s+(?:данных|методики)|отсутств|протокол\s*№|%|мг\s*/\s*кг",
                 text, re.I)):
             return []
-        if kind == "document" and not _document_reference(text):
-            return []
+        line = {"name": line["name"], "percent": line["percent"]}
+        if kind == "document":
+            if not _document_reference(text):
+                return []
+            if "attachment" in choice:
+                proof = _document_page(evidence, choice["attachment"], lab_doc)
+                if proof:
+                    line["attachment"] = proof
+                elif reading:
+                    line["lost"] = True
+                else:
+                    return []
         if (kind not in ("protocol", "document") or not re.search(r"[а-яёa-z]", text, re.I)
                 or len(re.findall(r"[а-яёa-z0-9]", text, re.I)) < 3):
             return []
@@ -226,15 +261,22 @@ def inspect(ctx, code, lab):
     if not block and isinstance(saved, dict) and saved.get("signature") == key:
         content = [key, src, saved.get("rows")]
         if saved.get("source") == src and saved.get("check") == _signature(content):
-            choices = _validated(rows, saved.get("rows"), lab.get("source_review"))
-    partial = any(r["kind"] == "footnote" for r in choices)
+            choices = _validated(rows, saved.get("rows"), lab.get("source_review"),
+                                 evidence=Evidence(site), lab_doc=leaf["doc"], reading=True)
+    lost = any(r.get("lost") for r in choices)
+    unlinked = any(r["kind"] == "document" and not r.get("attachment") for r in choices)
+    partial = unlinked or any(r["kind"] == "footnote" for r in choices)
+    pages = source_pages(ctx, lab) if leaf else []
+    for row in choices:
+        if proof := row.get("attachment"):
+            pages.append({**proof, "label": proof["file"], "components": [row["name"]]})
     return dict(fkko=code, source=src, leaf=leaf, signature=key, number=proto["number"],
                 date=proto["date"], require_document=bool(lab.get("source_review")),
                 message=lab.get("source_review") or (
                     "Методики распознаны не для всех строк. Сравните с таблицей измерений протокола. "
                     "Одна общая методика может относиться только к первому компоненту."), block=block,
-                confirmed=bool(choices) and not partial, partial=partial, stale=bool(saved and not choices), rows=choices or _suggestions(lab, rows),
-                source_pages=source_pages(ctx, lab) if leaf else [])
+                confirmed=bool(choices) and not partial, partial=partial, stale=lost or bool(saved and not choices), rows=choices or _suggestions(lab, rows),
+                needs_attachment=unlinked, source_pages=pages)
 
 
 def decide(ctx, changes):
@@ -257,9 +299,12 @@ def decide(ctx, changes):
         else:
             if review["block"] or d.get("_protocol_review", {}).get("reason") or d.get("_comp_kind") != "protocol":
                 return [review["block"] or "Сначала устраните расхождение карточки и протокола."], []
-            rows = _validated(review["rows"], request.get("rows"), review["require_document"])
+            rows = _validated(review["rows"], request.get("rows"), review["require_document"],
+                              evidence=Evidence(getattr(ctx, "_loaded_site_dir", None)),
+                              lab_doc=review["leaf"]["doc"])
             if not rows or request.get("checked") is not True:
-                hint = ("Сверьте каждую строку. Для документа нужны вид и реквизиты, например ТУ с номером. "
+                hint = ("Проверьте вид документа, реквизиты и выбранный лист PDF этой площадки. "
+                        "Если файл изменился, откройте площадку заново. "
                         "Название методики или слово «заказчик» не заменяет документ.")
                 if review["require_document"]:
                     hint += " Если реквизитов нет, выберите «Только сноска в расчёте». Сохранится черновик."
@@ -303,7 +348,9 @@ def describe(line, review):
     if line["kind"] == "footnote":
         return f'Сноска на листе {review["leaf"]["page"]} расчёта. Нужен первичный документ'
     if line["kind"] == "document":
-        return line["detail"]
+        if proof := line.get("attachment"):
+            return f'{line["detail"]}, лист {proof["page"]}'
+        return "Требуется сверка с первичным документом заказчика"
     return f'протокол № {review["number"]} от {review["date"]}, {line["detail"]}'
 
 

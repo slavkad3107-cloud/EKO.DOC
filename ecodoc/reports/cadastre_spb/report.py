@@ -129,7 +129,12 @@ class CadastreSPB(Report):
         if ob is not None and subject_code(ob.region_code or "") in ("", "78"):
             district, how = self._district_info(ob)
             code = re.sub(r"\D", "", str(ob.oktmo or ""))
-            if not district:
+            stated = _district_name(ob.address or "")
+            if how == "manual" and stated and stated.casefold() != district.casefold():
+                issues.append(Issue("error", "район",
+                                    f"введённый район «{district}» и район в адресе объекта "
+                                    f"«{stated}» не совпадают. Сверьте адрес этой площадки"))
+            elif not district:
                 why = (f"по ОКТМО объекта {code} район не определяется — проверьте ОКТМО "
                        f"или добавьте" if code else "добавьте")
                 issues.append(Issue("error", "район",
@@ -534,10 +539,10 @@ class CadastreSPB(Report):
         e = self.ctx.extra if isinstance(self.ctx.extra, dict) else {}
         manual = str(e.get("district") or "").strip()
         if manual:
-            return _district_name(manual) or manual, "manual"
+            return _known_district(_district_name(manual) or manual), "manual"
         found = _district_name(ob.address or "")
         if found:
-            return found, "address"
+            return _known_district(found), "address"
         code = str(ob.oktmo or "").strip()
         if code:
             for rec in oktmo_ref().values():
@@ -607,7 +612,12 @@ class CadastreSPB(Report):
 
 _RE_DISTRICT = re.compile(
     r"(?:(?<![А-Яа-яЁё])([А-ЯЁ][а-яё]+(?:ий|ый|ой))\s+(?:район|р-н)(?![А-Яа-яЁё]))"
-    r"|(?:(?<![А-Яа-яЁё])(?:район|р-н)\s+([А-ЯЁ][а-яё]+(?:ий|ый|ой))(?![А-Яа-яЁё]))")
+    r"|(?:(?<![А-Яа-яЁё])(?:район|р-н)\s+([А-ЯЁ][а-яё]+(?:ий|ый|ой))(?![А-Яа-яЁё]))", re.I)
+
+
+def _known_district(name: str) -> str:
+    from ecodoc.parsers.oktmo import spb_districts
+    return next((d for d in spb_districts() if d.casefold() == name.casefold()), "")
 
 
 def _district_name(text: str) -> str:
@@ -615,7 +625,7 @@ def _district_name(text: str) -> str:
     m = _RE_DISTRICT.search(text or "")
     if not m:
         return ""
-    return m.group(1) or m.group(2) or ""
+    return (m.group(1) or m.group(2) or "").capitalize()
 
 
 def _hazard(value) -> str:

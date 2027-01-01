@@ -1335,9 +1335,15 @@ def group(cands: list[Candidate], ctx=None) -> list[Group]:
             continue
         by_key.setdefault(c.key, []).append(c)
 
+    from ecodoc.core.waste_exclude import excluded_codes
+    excluded = excluded_codes(ctx)
     out: list[Group] = []
     for key, items in by_key.items():
-        _coll, _sel, attr = parse_key(key)
+        coll, sel, attr = parse_key(key)
+        if excluded and coll in ("wastes", "waste_acts"):
+            from ecodoc.core.waste_agg import norm_fkko
+            if norm_fkko(sel.get("fkko")) in excluded:
+                continue
         vals: dict[str, dict] = {}
         for c in items:
             value = to_tonnes(c.value, c.unit) if attr in _MASS_ATTRS else c.value

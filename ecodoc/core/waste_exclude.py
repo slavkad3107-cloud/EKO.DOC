@@ -20,14 +20,14 @@ from pathlib import Path
 from ecodoc.core.waste_agg import norm_fkko
 
 
+def _code(row) -> str:
+
+    return norm_fkko(row.get("fkko") if isinstance(row, dict) else row)
+
+
 def excluded_codes(ctx) -> set[str]:
     extra = ctx.extra if isinstance(getattr(ctx, "extra", None), dict) else {}
-    out = set()
-    for row in extra.get("waste_excluded") or []:
-        code = norm_fkko(row.get("fkko") if isinstance(row, dict) else row)
-        if code:
-            out.add(code)
-    return out
+    return {code for row in extra.get("waste_excluded") or [] if (code := _code(row))}
 
 
 def is_excluded(ctx, fkko) -> bool:
@@ -95,8 +95,8 @@ def forget(ctx, site_dir: str | Path | None, fkko: str) -> dict:
         if res["candidates"]:
             store.save()
 
-    rows = [r for r in (extra.get("waste_excluded") or []) if isinstance(r, dict)]
-    if not any(norm_fkko(r.get("fkko")) == code for r in rows):
+    rows = list(extra.get("waste_excluded") or [])
+    if not any(_code(r) == code for r in rows):
         rows.append({"fkko": code, "when": date.today().isoformat()})
     extra["waste_excluded"] = rows
     return res
@@ -106,7 +106,11 @@ def restore(ctx, fkko: str) -> bool:
     """Снять исключение (сам отход придётся загрузить/ввести заново)."""
     code = norm_fkko(fkko)
     extra = ctx.extra if isinstance(ctx.extra, dict) else {}
-    rows = [r for r in (extra.get("waste_excluded") or []) if isinstance(r, dict)]
-    kept = [r for r in rows if norm_fkko(r.get("fkko")) != code]
+    if not code:
+        return False
+    rows = extra.get("waste_excluded") or []
+    kept = [r for r in rows if _code(r) != code]
+    if len(kept) == len(rows):
+        return False
     extra["waste_excluded"] = kept
-    return len(kept) != len(rows)
+    return True

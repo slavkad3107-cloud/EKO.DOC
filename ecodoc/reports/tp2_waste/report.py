@@ -18,6 +18,59 @@ from ecodoc.render.xmlutil import _is_nvos_code as _is_nvos, data_packet_ni, el,
 from ecodoc.reports.base import Report
 
 
+def _protocol_hint(ctx) -> str:
+    """Реквизиты рядом на листе — повод для сверки, без записи в карточку."""
+    import re
+    from ecodoc.core.payment_evidence import Evidence
+    from ecodoc.core.validators import inn_valid, ogrn_valid
+    from ecodoc.intake import textcache
+
+    inn = str(ctx.organization.inn or "").strip()
+    if not inn.strip("0") or not inn_valid(inn) or not re.fullmatch(r"[0-9]{10}|[0-9]{12}", inn):
+        return ""
+    records = (ctx.extra or {}).get("lab_results")
+    if not isinstance(records, list):
+        return ""
+    names = set()
+    for rec in records:
+        if isinstance(rec, dict) and str(rec.get("customer_inn")) == inn:
+            m = re.fullmatch(r"(.+) \(лист [1-9][0-9]{0,3}\)", str(rec.get("_src") or ""))
+            if m:
+                names.add(m[1])
+    if not names:
+        return ""
+    evidence = Evidence(getattr(ctx, "_loaded_site_dir", None))
+    label, length = ("ОГРНИП", 15) if len(inn) == 12 else ("ОГРН", 13)
+    pair = re.compile(rf"\bИНН\s*[:№]?\s*{inn}[\s,;.]+{label}\s*[:№]?\s*([0-9]{{{length}}})\b", re.I)
+    hits = {}
+    for name in sorted(names):
+        ids = [sha for sha, row in evidence.docs.items() if row.get("file") == name]
+        if len(ids) != 1:
+            continue
+        sha, = ids
+        meta = evidence.docs[sha]
+        try:
+            if textcache.path_for(evidence.site, sha).resolve().parent != evidence.site / "texts":
+                continue
+            doc, _ = textcache.load_checked(evidence.site, sha, expected=meta.get("pages_total"))
+            if not doc or doc.path.name != name:
+                continue
+            for page, text in enumerate(doc.pages, 1):
+                for match in pair.finditer(text):
+                    value = match[1]
+                    if value not in hits and value.strip("0") and ogrn_valid(value) and evidence.original_pdf(sha, page):
+                        hits.setdefault(value, (name, page))
+        except (OSError, ValueError, TypeError, RuntimeError):
+            continue
+    if len(hits) > 1:
+        return f". В протоколах разные {label} рядом с этим ИНН. Сверьте с выпиской"
+    if hits:
+        value, (name, page) = next(iter(hits.items()))
+        return (f". В файле «{name}», лист {page}, рядом с ИНН {inn} прочитано "
+                f"«{label} {value}». Сверьте с выпиской и внесите в карточку организации")
+    return ""
+
+
 
 DRAFT_PREFIX = "ЧЕРНОВИК_"
 
@@ -710,13 +763,16 @@ class TP2Waste(Report):
         if fio_gap:
             issues.append(Issue("warning", "руководитель", fio_gap))
 
-        if not o.ogrn:
-            kind = "ОГРНИП" if o.is_individual else "ОГРН"
+        number = str(o.ogrn or "").strip()
+        kind, digits = ("ОГРНИП", 15) if o.is_individual else ("ОГРН", 13)
+        if not number.strip(" 0.—–-\t\r\n"):
             issues.append(Issue("error", kind,
                                 f"не указан {kind} — обязателен для сверки с ЕГРЮЛ/ЕГРИП "
-                                "при загрузке в ЛКПП"))
-        elif not ogrn_valid(o.ogrn):
-            issues.append(Issue("warning", "ОГРН", f"ОГРН {o.ogrn} не проходит проверку — сверьте"))
+                                "при загрузке в ЛКПП" + _protocol_hint(self.ctx)))
+        elif not number.isascii() or not number.isdecimal() or len(number) != digits:
+            issues.append(Issue("error", kind, f"для {kind} нужно {digits} цифр. Сверьте вид организации и номер в выписке"))
+        elif not ogrn_valid(number):
+            issues.append(Issue("warning", kind, f"{kind} {number} не проходит проверку — сверьте"))
         issues.extend(self._oktmo_issues())
 
         for why in self._signer_draft_reasons():

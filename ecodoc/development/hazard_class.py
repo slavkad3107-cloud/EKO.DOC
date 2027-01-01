@@ -397,6 +397,11 @@ def for_waste(ctx, selector) -> dict:
         if not code:
             return {"error": "не указан код ФККО отхода"}
         rec = next((p for p in passports if norm_fkko(p.get("fkko")) == code), {})
+
+
+    from ecodoc.core.waste_exclude import is_excluded
+    if is_excluded(ctx, code):
+        return {"error": f"Отход {code} исключён пользователем. Для расчёта сначала верните его в перечень."}
     w = next((x for x in ctx.wastes if code and norm_fkko(x.fkko_code) == code),
              None)
     if w is None:

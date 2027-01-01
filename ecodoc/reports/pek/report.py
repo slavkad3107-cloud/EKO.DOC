@@ -422,8 +422,11 @@ class PEKReport(Report):
             issues.append(Issue("error", "наименование", "не указано наименование организации"))
         if not self.ctx.period.year:
             issues.append(Issue("error", "период", "не указан отчётный год"))
-        if not self.ctx.objects:
-            issues.append(Issue("error", "объекты", "ПЭК сдаётся по объектам I–III категории — добавьте объект НВОС"))
+        if not any(str(v or "").strip() for ob in (self.ctx.objects or [])
+                   for v in (ob.code, ob.name, ob.address, ob.cadastral)):
+            issues.append(Issue("error", "объекты",
+                                "ПЭК сдаётся по объектам I–III категории — добавьте объект НВОС. "
+                                "Сверьте код, адрес и категорию с выпиской по этой площадке"))
 
         for why in self._no_code_draft_reasons():
             issues.append(Issue("warning", "черновик",

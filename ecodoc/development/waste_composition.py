@@ -346,6 +346,8 @@ def prepared(ctx: ReportContext) -> list[dict]:
             lab.pop("source_review", None)
         elif lab and review.get("partial"):
             lab = {**lab, "_partial_review": review}
+            if review.get("needs_attachment"):
+                lab["source_review"] = "Нужен проверенный лист документа заказчика для компонента."
         manual = basis.get("_comp_kind") == "manual"
         if manual:
 

@@ -2624,7 +2624,8 @@ def _composition_answer(ctx, folder: Path, made: list) -> dict:
         if lab:
             r["protocol"] = wc.protocol_requisites(ctx, lab)["number"]
             r["method_doc"] = "; ".join(wc.protocol_mis(lab))
-            if links := source_pages(ctx, lab, evidence):
+            review = lab.get("_row_review") or lab.get("_partial_review") or {}
+            if links := review.get("source_pages") or source_pages(ctx, lab, evidence):
                 r["source_pages"] = links
         if it.get("protocol_conflict"):
             r["protocol_conflict"] = it["protocol_conflict"]
@@ -3439,7 +3440,7 @@ def _passport_settings_state(ctx) -> dict:
         "stage_reason": SS.stage_reason(ctx),
     }
     conflicts: list[dict] = []
-    from ecodoc.development.component_evidence import details_gaps
+    from ecodoc.development.component_evidence import details_gaps, document_options
     protocol_reviews = []
     row_reviews, missing, places, addresses = [], {}, [], []
     from ecodoc.development import document_review, sampling_place
@@ -3507,6 +3508,7 @@ def _passport_settings_state(ctx) -> dict:
             "place_reviews": addresses, "date_reviews": protocol_dates.state(ctx),
             "sampling_reviews": sampling_place.state(ctx), "needs_review": needs_review,
             "row_reviews": row_reviews, "missing_details": missing, "sample_places": places,
+            "component_documents": document_options(ctx) if row_reviews else [],
             "pending_protocols": _pending_protocols(ctx),
             "passports": {"targets": ready + drafts, "ready": ready, "drafts": drafts,
                           "skipped": skipped},
@@ -4818,7 +4820,8 @@ def api_waste_compositions(params, body, ctx):
     labels = {"manual": "сведения, введённые вручную", "protocol": "протокол состава",
               "passport": "паспорт отхода (скан)", "oos": "ООС/ПНООЛР",
               "pnoolr": "ООС/ПНООЛР", "generated": "сгенерированный паспорт"}
-    rows, seen = [], set()
+    from ecodoc.core.waste_exclude import excluded_codes
+    rows, seen = [], excluded_codes(ctx)
     for w in ctx.wastes:
         code = norm_fkko(w.fkko_code)
         if not code or code in seen:

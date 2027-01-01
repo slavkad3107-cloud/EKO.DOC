@@ -112,14 +112,19 @@ class Evidence:
         """Отдельная от платежей возможность просмотра листа сохранённого PDF."""
         rec = self.docs.get(doc) or {}
         name = rec.get("file")
-        if not (self.site and isinstance(name, str) and name.lower().endswith(".pdf")
+        if not (self.site and type(page) is int and isinstance(name, str) and name.lower().endswith(".pdf")
                 and _page_number(page) and page <= _page_number(rec.get("pages_total"))):
             return None
         try:
             path = _safe_file(self.site, self.site / "attachments", name)
             if path and self._original_ok(doc):
-                return path
-        except OSError:
+
+                import pymupdf
+                with pymupdf.open(path) as pdf:
+                    if (pdf.is_pdf and not pdf.needs_pass and page <= pdf.page_count
+                            and not pdf[page - 1].rect.is_empty):
+                        return path
+        except (OSError, RuntimeError, ValueError, IndexError, ImportError):
             pass
         return None
 

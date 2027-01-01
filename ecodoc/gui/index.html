@@ -9505,7 +9505,7 @@ function renderPassportSettings(st){
     if (r.stale) h+='<div class="issue warning">Условия изменились. Прежняя сверка больше не применяется.</div>';
     if (r.block) h+='<p class="issue warning">'+esc(r.block)+'</p>';
     else {
-      h+='<p class="hint">Для анализа укажите методику из протокола. Для документации укажите вид документа и его реквизиты.'+
+      h+='<p class="hint">Для анализа укажите методику из протокола. Для документации укажите вид и реквизиты, выберите загруженный PDF и откройте нужный лист. Без файла реквизиты сохранятся в черновике.'+
         (r.require_document?' Если в расчёте есть только сноска, сохраните её отдельно. До получения документа останется черновик.':'')+'</p>';
       const options=[["","Выберите источник"],["protocol","Протокол № "+r.number],["document","Документация заказчика"]];
       if(r.require_document) options.push(["footnote","Только сноска в расчёте"]);
@@ -9516,10 +9516,12 @@ function renderPassportSettings(st){
           '<select aria-label="Источник для '+esc(row.name)+'" data-row-check '+(r.confirmed?'':'data-pending')+'>'+
           stOptions(options,row.kind||(row.suggested?"protocol":""))+'</select>'+
           '<input aria-label="Методика или документ" maxlength="180" placeholder="Методика или документ" value="'+esc(row.detail||row.suggested||"")+'"'+
-          (row.kind==="footnote"?" disabled":"")+'></div>';
+          (row.kind==="footnote"?" disabled":"")+'>'+
+          '<div data-doc-area style="grid-column:1/-1">'+
+          (row.kind==="document"?componentDocumentHtml(st,r,row.attachment):'')+'</div></div>';
       }
       h+='<label><input type="checkbox" data-checked> Сверил каждую строку с оригиналом</label>';
-      if(r.confirmed||r.partial) h+='<div><b>'+(r.partial?'Сноска сохранена. Требуется документ, выдача остаётся черновой.':'Сверка сохранена.')+'</b> <label><input type="checkbox" data-undo> Снять подтверждение</label></div>';
+      if(r.confirmed||r.partial) h+='<div><b>'+(r.needs_attachment?'Реквизиты сохранены. Для подтверждения нужен доступный лист документа. Оба файла остаются черновиками.':r.partial?'Сноска сохранена. Требуется документ, выдача остаётся черновой.':'Сверка сохранена.')+'</b> <label><input type="checkbox" data-undo> Снять подтверждение</label></div>';
     }
     h+='</fieldset>';
   }
@@ -9603,9 +9605,15 @@ async function savePassportSettings(btn){
     if (r.block) continue;
     const rows=Array.from(el.querySelectorAll("[data-proof-line]"),(x,j)=>({
       name:r.rows[j].name,percent:r.rows[j].percent,
-      kind:x.querySelector("select").value,detail:x.querySelector("select").value==="footnote"?"":x.querySelector("input").value.trim()
+      kind:x.querySelector("[data-row-check]").value,detail:x.querySelector("[data-row-check]").value==="footnote"?"":x.querySelector("input").value.trim(),
+      attachment:componentAttachment(x)
     }));
-    if (!undo && !checked && rows.every((x,j)=>x.kind===(r.rows[j].kind||(r.rows[j].suggested?"protocol":"")) && x.detail===(r.rows[j].detail||r.rows[j].suggested||""))) continue;
+    if (!undo && !checked && rows.every((x,j)=>x.kind===(r.rows[j].kind||(r.rows[j].suggested?"protocol":"")) && x.detail===(r.rows[j].detail||r.rows[j].suggested||"") &&
+          x.attachment?.doc===r.rows[j].attachment?.doc && x.attachment?.page===r.rows[j].attachment?.page)) continue;
+    if(!undo && rows.some(x=>x.attachment && !(Number.isInteger(x.attachment.page) && x.attachment.page>0))){
+      notify("Укажите номер листа документа заказчика.", "warn", 8000);
+      el.scrollIntoView({block:"center"});return;
+    }
     if(!undo && (!checked || rows.some(x=>!x.kind || (!x.detail && x.kind!=="footnote")))){
       notify("Сверьте компоненты по оригиналу, заполните каждую строку и поставьте отметку о проверке.", "warn", 8000);
       el.scrollIntoView({block:"center"});return;
@@ -9649,8 +9657,43 @@ async function savePassportSettings(btn){
 }
 // подробности ответа devdoc этапа 2: готовые / черновики с причиной /
 // не выпускаемые / комплекты / расчёты / чего не хватает
+function componentDocumentHtml(st,r,proof){
+  const docs=(st.component_documents||[]).filter(d=>d.doc!==r.leaf?.doc);
+  if(!docs.length) return '<div class="hint">Загрузите PDF документа заказчика в эту площадку. Реквизиты можно сохранить сейчас.</div>';
+  const limit=docs.find(d=>d.doc===proof?.doc)?.pages||9999;
+  const items=docs.map(d=>[d.doc,d.file+' ('+d.pages+' л.)']);
+  return '<div class="row"><label style="min-width:0;max-width:100%">Документ заказчика<br>'+
+    '<select data-component-doc style="max-width:100%">'+stOptions([["","Нет файла · оставить черновик"],...items],proof?.doc||"")+'</select></label>'+
+    '<label>Лист<br><input data-component-page type="number" min="1" max="'+limit+'"  step="1" style="width:7em" value="'+
+    (proof?esc(String(proof.page)):'')+'"'+(proof?'':' disabled')+'></label>'+
+    '<span data-component-link>'+(proof?labPageLinks({source_pages:[{...proof,label:"Открыть"}]}):'')+'</span></div>';
+}
+function componentAttachment(line){
+  if(line.querySelector("[data-row-check]").value!=="document") return;
+  const doc=line.querySelector("[data-component-doc]")?.value;
+  if(doc) return {doc,page:Number(line.querySelector("[data-component-page]").value)};
+}
+function updateComponentLink(el){
+  const line=el.closest("[data-proof-line]"), link=line.querySelector("[data-component-link]");
+  const proof=componentAttachment(line);
+  const limit=Number(line.querySelector("[data-component-page]").max);
+  link.innerHTML=!proof?"":Number.isInteger(proof.page)&&proof.page>=1&&proof.page<=limit?
+    labPageLinks({source_pages:[{...proof,label:"Открыть"}]}):"Введите лист от 1 до "+limit;
+}
+document.addEventListener("input",e=>{
+  if(e.target.matches?.("[data-component-page]")) updateComponentLink(e.target);
+});
 document.addEventListener("change", e=>{
+  if(e.target.matches?.("[data-component-doc]")){
+    const area=e.target.closest("[data-doc-area]"), page=area.querySelector("[data-component-page]");
+    const doc=(STAGE2.component_documents||[]).find(d=>d.doc===e.target.value);
+    page.disabled=!doc;page.value="";page.max=String(doc?.pages||9999);
+    updateComponentLink(e.target);return;
+  }
   if(!e.target.matches?.("select[data-row-check]")) return;
+  const line=e.target.closest("[data-proof-line]");
+  const r=STAGE2.row_reviews[Number(line.closest("[data-review-index]").dataset.reviewIndex)];
+  line.querySelector("[data-doc-area]").innerHTML=e.target.value==="document"?componentDocumentHtml(STAGE2,r):"";
   const input=e.target.closest("[data-proof-line]").querySelector("input");
   input.disabled=e.target.value==="footnote";
   input.placeholder=input.disabled?"Нужен первичный документ":e.target.value==="document"?"Вид документа и реквизиты":"Методика из протокола";
